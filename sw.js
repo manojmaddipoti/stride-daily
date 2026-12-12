@@ -1,4 +1,4 @@
-const CACHE_NAME = 'stride-v5';
+const CACHE_NAME = 'stride-v6';
 const ASSETS = [
   './',
   './index.html',
@@ -23,11 +23,20 @@ self.addEventListener('activate', (e) => {
   self.clients.claim();
 });
 
+// Network-first with offline cache fallback so GitHub Pages updates appear immediately
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
   const url = new URL(e.request.url);
   if (url.origin !== self.location.origin) return;
   e.respondWith(
-    caches.match(e.request).then((cached) => cached || fetch(e.request))
+    fetch(e.request)
+      .then((res) => {
+        if (res && res.status === 200) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(e.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(e.request))
   );
 });

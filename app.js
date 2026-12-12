@@ -31,6 +31,7 @@
       if (raw) {
         const parsed = JSON.parse(raw);
         if (!parsed.dailyHistory) parsed.dailyHistory = {};
+        if (!parsed.mealOverrides) parsed.mealOverrides = {};
         return parsed;
       }
     } catch (e) {}
@@ -39,6 +40,7 @@
       daySessions: {},
       completedSessions: {},
       activeSwaps: {},
+      mealOverrides: {},    // d{dayIdx}_m{i} -> { name, kcal, p }
       customMeals: {},
       liftNotes: {},
       waterOz: {},
@@ -62,10 +64,16 @@
       const nut = calcNutrition(dayObj, sess);
       const prog = calcSessionItems(sess);
       const plannedChecked = [];
+      const overriddenMeals = [];
       dayObj.meals.forEach((m, i) => {
+        const ov = (state.mealOverrides || {})[`d${dayIdx}_m${i}`];
         if (state.checks[`d${dayIdx}_meal_${i}`]) {
-          const isSwapped = !!state.activeSwaps[`d${dayIdx}_mswap_${i}`];
-          plannedChecked.push(isSwapped ? m.swap : m.title);
+          if (ov) {
+            overriddenMeals.push({ slot: m.slot.split(' (')[0], name: ov.name, kcal: ov.kcal || 0, p: ov.p || 0 });
+          } else {
+            const isSwapped = !!state.activeSwaps[`d${dayIdx}_mswap_${i}`];
+            plannedChecked.push(isSwapped ? m.swap : m.title);
+          }
         }
       });
       const habitsDone = ['creatine', 'sleep', 'steps', 'clean'].filter((h) => !!state.habits[`d${dayIdx}_${h}`]);
@@ -88,7 +96,7 @@
         waterOz: state.waterOz[`d${dayIdx}`] || 0,
         habits: habitsDone,
         plannedMealsChecked: plannedChecked,
-        actualMealsLogged: (state.customMeals[dayIdx] || []).slice(),
+        actualMealsLogged: [...overriddenMeals, ...(state.customMeals[dayIdx] || [])],
         liftNotes: sessLiftNotes
       };
     } catch (e) {}
@@ -171,6 +179,8 @@
   let moreSection = 'grocery';
   let openVideos = {};
   let expandedTodayBlocks = {};
+  let openMealEditors = {}; // key: d{dayIdx}_m{i} -> true only when user clicks "Ate something else"
+  let showExtraSnackBox = false;
   let videoFilter = 'All';
   let videoSearch = '';
 
@@ -365,10 +375,16 @@
     let eaten = { kcal: 0, p: 0, c: 0, f: 0, count: 0 };
     dayObj.meals.forEach((m, i) => {
       if (state.checks[`d${dayObj.dayIndex}_meal_${i}`]) {
-        eaten.kcal += m.macros.kcal;
-        eaten.p += m.macros.p;
-        eaten.c += m.macros.c;
-        eaten.f += m.macros.f;
+        const ov = (state.mealOverrides || {})[`d${dayObj.dayIndex}_m${i}`];
+        if (ov) {
+          eaten.kcal += Number(ov.kcal) || 0;
+          eaten.p += Number(ov.p) || 0;
+        } else {
+          eaten.kcal += m.macros.kcal;
+          eaten.p += m.macros.p;
+          eaten.c += m.macros.c;
+          eaten.f += m.macros.f;
+        }
         eaten.count += 1;
       }
     });
@@ -530,6 +546,24 @@
     `;
   }
 
+  function renderInlineMealEditor(dayIdx, mealIdx, existingOv) {
+    const key = `d${dayIdx}_m${mealIdx}`;
+    const nameVal = (existingOv?.name || '').replace(/"/g, '&quot;');
+    const kcalVal = existingOv?.kcal ? existingOv.kcal : '';
+    const pVal = existingOv?.p ? existingOv.p : '';
+    return `
+      <div class="ate-box" style="margin-top:9px;padding-top:9px" data-stopcheck="1">
+        <input type="text" class="field" id="ov_name_${key}" placeholder="What did you actually eat? (e.g. 2 dosas + egg curry)" value="${nameVal}" />
+        <div class="ate-form-row" style="grid-template-columns:1fr 1fr auto auto;margin-top:6px">
+          <input type="number" class="field" id="ov_kcal_${key}" placeholder="kcal (opt)" value="${kcalVal}" />
+          <input type="number" class="field" id="ov_p_${key}" placeholder="Pro g (opt)" value="${pVal}" />
+          <button type="button" class="btn-forest" data-saveov="${key}" data-ovday="${dayIdx}" data-ovidx="${mealIdx}">Save</button>
+          <button type="button" class="btn-soft" data-closeov="${key}">Cancel</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderTodayTab(dayObj, sess) {
     const nut = calcNutrition(dayObj, sess);
     const groc = calcGroceryCounts();
@@ -579,20 +613,33 @@
       .map((m, i) => {
         const k = `d${dayObj.dayIndex}_meal_${i}`;
         const swapKey = `d${dayObj.dayIndex}_mswap_${i}`;
+        const ovKey = `d${dayObj.dayIndex}_m${i}`;
+        const ov = (state.mealOverrides || {})[ovKey];
+        const isEditing = !!openMealEditors[ovKey];
         const isSwapped = !!state.activeSwaps[swapKey];
         const done = !!state.checks[k];
         const shortSlot = m.slot.split(' (')[0];
-        const displayTitle = isSwapped ? m.swap : m.title;
+        const displayTitle = ov ? ov.name : isSwapped ? m.swap : m.title;
+        const metaLine = ov
+          ? `${shortSlot} · Actually ate${ov.kcal ? ` · ${ov.kcal} kcal` : ''}${ov.p ? ` · ${ov.p} g protein` : ''}`
+          : `${shortSlot} · ${m.macros.kcal} kcal · ${m.macros.p} g protein${isSwapped ? ' · Swapped' : ''}`;
         return `
-          <div class="check-row ${done ? 'done' : ''}" data-check="${k}">
+          <div class="check-row ${done ? 'done' : ''}" style="align-items:flex-start">
             <div class="row-left">
               ${mealIconSvg(i)}
-              <div>
-                <div class="row-meta">${shortSlot} · ${m.macros.kcal} kcal · ${m.macros.p} g protein${isSwapped ? ' · Swapped' : ''}</div>
-                <div class="row-title">${displayTitle}</div>
+              <div style="flex:1">
+                <div data-check="${k}">
+                  <div class="row-meta">${metaLine}</div>
+                  <div class="row-title">${displayTitle}</div>
+                </div>
+                <div class="inline-actions" style="margin-top:5px">
+                  <button type="button" class="mini-pill" data-openov="${ovKey}">${ov ? '✎ Edit what I ate' : '✎ Ate something else'}</button>
+                  ${ov ? `<button type="button" class="mini-pill" data-clearov="${ovKey}">↩ Restore plan</button>` : ''}
+                </div>
+                ${isEditing ? renderInlineMealEditor(dayObj.dayIndex, i, ov) : ''}
               </div>
             </div>
-            <button type="button" class="radio-check" aria-label="Toggle meal">${checkSvg()}</button>
+            <button type="button" class="radio-check" data-check="${k}" aria-label="Toggle meal">${checkSvg()}</button>
           </div>
         `;
       })
@@ -680,7 +727,6 @@
               <button type="button" class="text-link" data-goto="meals">Recipes & swaps</button>
             </div>
             <div class="row-list">${mealRows}</div>
-            ${renderActualFoodBox(dayObj, nut)}
             <div class="macro-summary">
               <div>
                 <div class="macro-big">${nut.eaten.kcal}</div>
@@ -832,20 +878,29 @@
       .map((m, i) => {
         const ck = `d${dayObj.dayIndex}_meal_${i}`;
         const swapKey = `d${dayObj.dayIndex}_mswap_${i}`;
+        const ovKey = `d${dayObj.dayIndex}_m${i}`;
+        const ov = (state.mealOverrides || {})[ovKey];
+        const isEditing = !!openMealEditors[ovKey];
         const done = !!state.checks[ck];
         const isSwapped = !!state.activeSwaps[swapKey];
+        const macroPill = ov
+          ? `${ov.p ? ov.p + 'g P · ' : ''}${ov.kcal ? ov.kcal + ' kcal' : 'Custom meal logged'}`
+          : `${m.macros.p}g P · ${m.macros.kcal} kcal · ${m.macros.c}g C · ${m.macros.f}g F`;
         return `
           <div class="check-row ${done ? 'done' : ''}" style="align-items:flex-start">
             <div class="row-left">
               ${mealIconSvg(i)}
               <div style="flex:1">
-                <div class="row-meta">${m.slot} · ${isSwapped ? 'Swapped Option' : m.cuisine}</div>
-                <div class="row-title">${isSwapped ? m.swap : m.title}</div>
-                <div class="row-sub">${isSwapped ? 'Same target protein & calories as primary meal (' + m.title + ').' : m.details}</div>
+                <div class="row-meta">${m.slot} · ${ov ? 'Actually Ate' : isSwapped ? 'Swapped Option' : m.cuisine}</div>
+                <div class="row-title">${ov ? ov.name : isSwapped ? m.swap : m.title}</div>
+                <div class="row-sub">${ov ? 'Replaced suggested meal (' + m.title + ').' : isSwapped ? 'Same target protein & calories as primary meal (' + m.title + ').' : m.details}</div>
                 <div class="inline-actions">
-                  <span class="mini-pill" style="cursor:default">${m.macros.p}g P · ${m.macros.kcal} kcal · ${m.macros.c}g C · ${m.macros.f}g F</span>
-                  <button type="button" class="mini-pill" data-swaptoggle="${swapKey}">${isSwapped ? '↩ Back to primary' : '⇄ Swap Indian ↔ Med'}</button>
+                  <span class="mini-pill" style="cursor:default">${macroPill}</span>
+                  ${!ov ? `<button type="button" class="mini-pill" data-swaptoggle="${swapKey}">${isSwapped ? '↩ Back to primary' : '⇄ Swap Indian ↔ Med'}</button>` : ''}
+                  <button type="button" class="mini-pill" data-openov="${ovKey}">${ov ? '✎ Edit' : '✎ Ate something else'}</button>
+                  ${ov ? `<button type="button" class="mini-pill" data-clearov="${ovKey}">↩ Restore plan</button>` : ''}
                 </div>
+                ${isEditing ? renderInlineMealEditor(dayObj.dayIndex, i, ov) : ''}
               </div>
             </div>
             <button type="button" class="radio-check" data-check="${ck}" aria-label="Toggle meal">${checkSvg()}</button>
@@ -910,11 +965,11 @@
       </section>
 
       <section class="card" style="margin-bottom:14px">
-        <div class="card-head" style="margin-bottom:4px">
-          <h2 class="card-title">Log what you really ate instead</h2>
+        <div class="card-head" style="margin-bottom:${showExtraSnackBox || nut.extras.length ? '6px' : '0'}">
+          <h2 class="card-title">Extra snack or drink${nut.extras.length ? ` (${nut.extras.length})` : ''}</h2>
+          <button type="button" class="mini-pill" id="toggleExtraBoxBtn">${showExtraSnackBox ? 'Hide' : '+ Add extra'}</button>
         </div>
-        <div class="row-sub">Skipped a suggested meal or ate out? Type it below (calories & protein are optional — enter them if you want them added to your daily deficit).</div>
-        ${renderActualFoodBox(dayObj, nut)}
+        ${showExtraSnackBox || nut.extras.length ? renderActualFoodBox(dayObj, nut) : ''}
       </section>
 
       <section class="card">
@@ -1442,6 +1497,65 @@
       });
     });
 
+    main.querySelectorAll('[data-openov]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = el.dataset.openov;
+        openMealEditors[k] = !openMealEditors[k];
+        render();
+        if (openMealEditors[k]) {
+          const inp = document.getElementById('ov_name_' + k);
+          if (inp) inp.focus();
+        }
+      });
+    });
+
+    main.querySelectorAll('[data-closeov]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        delete openMealEditors[el.dataset.closeov];
+        render();
+      });
+    });
+
+    main.querySelectorAll('[data-saveov]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = el.dataset.saveov;
+        const dIdx = Number(el.dataset.ovday);
+        const mIdx = Number(el.dataset.ovidx);
+        const name = (document.getElementById('ov_name_' + k)?.value || '').trim();
+        if (!name) return;
+        const kcal = parseInt(document.getElementById('ov_kcal_' + k)?.value, 10) || 0;
+        const p = parseInt(document.getElementById('ov_p_' + k)?.value, 10) || 0;
+        if (!state.mealOverrides) state.mealOverrides = {};
+        state.mealOverrides[k] = { name, kcal, p };
+        state.checks[`d${dIdx}_meal_${mIdx}`] = true;
+        delete openMealEditors[k];
+        saveState();
+        render();
+      });
+    });
+
+    main.querySelectorAll('[data-clearov]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const k = el.dataset.clearov;
+        if (state.mealOverrides) delete state.mealOverrides[k];
+        delete openMealEditors[k];
+        saveState();
+        render();
+      });
+    });
+
+    const toggleExtraBtn = document.getElementById('toggleExtraBoxBtn');
+    if (toggleExtraBtn) {
+      toggleExtraBtn.addEventListener('click', () => {
+        showExtraSnackBox = !showExtraSnackBox;
+        render();
+      });
+    }
+
     const submitExtraFood = () => {
       const nameEl = document.getElementById('extraName');
       const slotEl = document.getElementById('extraSlot');
@@ -1697,6 +1811,7 @@
       orderedDays.forEach((c) => snapshotDayToHistory(c.dayIdx));
       state.completedSessions = {};
       state.checks = {};
+      state.mealOverrides = {};
       state.customMeals = {};
       state.waterOz = {};
       state.habits = {};
