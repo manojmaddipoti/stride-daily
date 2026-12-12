@@ -1,6 +1,6 @@
 (function () {
   const DATA = window.RECOMP_DATA;
-  const STORAGE_KEY = 'stride_state_v4';
+  const STORAGE_KEY = 'stride_state_v7';
 
   const now = new Date();
   const todayRealIdx = now.getDay(); // 0=Sun..6=Sat
@@ -27,11 +27,14 @@
 
   function loadState() {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('stride_state_v4');
       if (raw) {
         const parsed = JSON.parse(raw);
         if (!parsed.dailyHistory) parsed.dailyHistory = {};
         if (!parsed.mealOverrides) parsed.mealOverrides = {};
+        if (!parsed.selectedRecipes) parsed.selectedRecipes = {};
+        if (!parsed.customMeals) parsed.customMeals = {};
+        if (!parsed.customGroceries) parsed.customGroceries = [];
         return parsed;
       }
     } catch (e) {}
@@ -39,15 +42,15 @@
       checks: {},
       daySessions: {},
       completedSessions: {},
-      activeSwaps: {},
-      mealOverrides: {},    // d{dayIdx}_m{i} -> { name, kcal, p }
-      customMeals: {},
+      selectedRecipes: {},  // d{dayIdx}_s{slotIdx} -> recipeId
+      mealOverrides: {},    // d{dayIdx}_m{slotIdx} -> { name, kcal, p } ("Ate something else")
+      customMeals: {},      // dayIdx -> [{ slot, name, kcal, p }]
       liftNotes: {},
       waterOz: {},
       habits: {},
-      groceries: {},
+      groceries: {},        // key: gKey -> true
       customGroceries: [],
-      dailyHistory: {},     // YYYY-MM-DD -> full daily snapshot for monthly export
+      dailyHistory: {},     // YYYY-MM-DD -> full daily snapshot
       goalLossPerWeek: 1.0,
       weekNum: 1,
       bodyLogs: [{ date: todayISO, weight: 203.0, waist: 38.0 }]
@@ -55,6 +58,169 @@
   }
 
   let state = loadState();
+
+  let activeDayIdx = todayRealIdx;
+  let activeTab = 'today';
+  let moreSection = 'grocery';
+  let groceryScope = 'week'; // 'week' | 'day'
+  let recipeBrowseFilter = 'all';
+  let openVideos = {};
+  let expandedTodayBlocks = {};
+  let openMealEditors = {};
+  let showExtraSnackBox = false;
+  let videoFilter = 'All';
+  let videoSearch = '';
+
+  let restTimer = { secLeft: 0, intervalId: null };
+  let timer = {
+    mode: 'amrap',
+    minutes: 14,
+    running: false,
+    phase: 'idle',
+    secLeft: 14 * 60,
+    elapsed: 0,
+    round: 1,
+    intervalId: null
+  };
+
+  function getDayData(idx) {
+    return DATA.days.find((d) => d.dayIndex === idx) || DATA.days[1];
+  }
+
+  function getSessionById(id) {
+    return DATA.sessions.find((s) => s.id === id) || DATA.sessions[0];
+  }
+
+  function getAssignedSession(dayIdx) {
+    const d = getDayData(dayIdx);
+    return getSessionById(state.daySessions[dayIdx] || d.defaultSessionId);
+  }
+
+  function getRecipeForSlot(dayIdx, slotIdx) {
+    const dayObj = getDayData(dayIdx);
+    const slot = dayObj.mealSlots[slotIdx];
+    const chosenId = (state.selectedRecipes || {})[`d${dayIdx}_s${slotIdx}`] || slot.recipeId;
+    return DATA.recipes[chosenId] || DATA.recipes[slot.recipeId];
+  }
+
+  function getRecipesBySlotType(slotType) {
+    return Object.values(DATA.recipes).filter((r) => r.slotType === slotType);
+  }
+
+  // Dynamic Grocery List built directly from active meal & shake selections!
+  function buildDynamicGroceryList(scope) {
+    const targetDays = scope === 'day' ? [getDayData(activeDayIdx)] : DATA.days;
+    const catOrder = ['Proteins & Dairy', 'Produce', 'Grains & Legumes', 'Spices & Pantry'];
+    const buckets = {};
+    catOrder.forEach((c) => { buckets[c] = {}; });
+
+    targetDays.forEach((dayObj) => {
+      dayObj.mealSlots.forEach((_, si) => {
+        const ov = (state.mealOverrides || {})[`d${dayObj.dayIndex}_m${si}`];
+        if (ov) return; // skipped planned recipe & ate something else
+        const rec = getRecipeForSlot(dayObj.dayIndex, si);
+        if (!rec || !rec.ingredients) return;
+        rec.ingredients.forEach((ing) => {
+          const cat = buckets[ing.cat] ? ing.cat : 'Spices & Pantry';
+          const key = ing.gKey || ing.item;
+          if (!buckets[cat][key]) {
+            buckets[cat][key] = { gKey: key, count: 0, qtys: [], recipes: new Set() };
+          }
+          buckets[cat][key].count += 1;
+          buckets[cat][key].qtys.push(ing.qty);
+          buckets[cat][key].recipes.add(rec.title);
+        });
+      });
+    });
+
+    return catOrder
+      .map((cat) => {
+        const items = Object.values(buckets[cat]).sort((a, b) => b.count - a.count || a.gKey.localeCompare(b.gKey));
+        return { category: cat, items };
+      })
+      .filter((c) => c.items.length > 0);
+  }
+
+  function calcGroceryCounts(scope = 'week') {
+    const groups = buildDynamicGroceryList(scope);
+    let total = 0, left = 0;
+    groups.forEach((g) => {
+      g.items.forEach((it) => {
+        total += 1;
+        if (!state.groceries[it.gKey]) left += 1;
+      });
+    });
+    (state.customGroceries || []).forEach((cg) => {
+      total += 1;
+      if (!cg.done) left += 1;
+    });
+    return { total, left };
+  }
+
+  function calcEnergyTargets(sess) {
+    const isRec = sess.category === 'ruck';
+    const tdee = isRec ? 2650 : 2850;
+    const rate = Number(state.goalLossPerWeek) || 1.0;
+    const dailyDeficit = Math.round(rate * 500);
+    const targetKcal = Math.max(1850, tdee - dailyDeficit);
+    const protein = 200;
+    const fat = isRec ? 70 : 68;
+    const carbs = Math.max(100, Math.round((targetKcal - protein * 4 - fat * 9) / 4));
+    return { tdee, rate, dailyDeficit, targetKcal, protein, carbs, fat, isRec };
+  }
+
+  function calcNutrition(dayObj, sess) {
+    const energy = calcEnergyTargets(sess);
+    let planned = { kcal: 0, p: 0, c: 0, f: 0 };
+    let eaten = { kcal: 0, p: 0, c: 0, f: 0, count: 0 };
+
+    dayObj.mealSlots.forEach((_, i) => {
+      const ov = (state.mealOverrides || {})[`d${dayObj.dayIndex}_m${i}`];
+      const rec = getRecipeForSlot(dayObj.dayIndex, i);
+      const mk = ov ? { kcal: Number(ov.kcal) || 0, p: Number(ov.p) || 0, c: 0, f: 0 } : rec.macros;
+      planned.kcal += mk.kcal;
+      planned.p += mk.p;
+      planned.c += mk.c;
+      planned.f += mk.f;
+
+      if (state.checks[`d${dayObj.dayIndex}_meal_${i}`]) {
+        eaten.kcal += mk.kcal;
+        eaten.p += mk.p;
+        eaten.c += mk.c;
+        eaten.f += mk.f;
+        eaten.count += 1;
+      }
+    });
+
+    const extras = state.customMeals[dayObj.dayIndex] || [];
+    extras.forEach((ex) => {
+      eaten.kcal += Number(ex.kcal) || 0;
+      eaten.p += Number(ex.p) || 0;
+    });
+    const remainingKcal = energy.targetKcal - eaten.kcal;
+    return { energy, planned, eaten, extras, remainingKcal };
+  }
+
+  function calcSessionItems(sess) {
+    let total = 0, done = 0;
+    sess.workoutBlocks.forEach((b, bi) => {
+      b.items.forEach((_, ii) => {
+        total += 1;
+        if (state.checks[`sess_${sess.id}_ex_${bi}_${ii}`]) done += 1;
+      });
+    });
+    return { total, done };
+  }
+
+  function calcWeeklyQuota() {
+    const counts = { wod: 0, run: 0, ruck: 0 };
+    DATA.sessions.forEach((s) => {
+      const p = calcSessionItems(s);
+      if (state.completedSessions[s.id] || (p.total > 0 && p.done === p.total)) counts[s.category] += 1;
+    });
+    return counts;
+  }
+
   function snapshotDayToHistory(dayIdx) {
     try {
       const cal = orderedDays.find((c) => c.dayIdx === dayIdx);
@@ -65,14 +231,14 @@
       const prog = calcSessionItems(sess);
       const plannedChecked = [];
       const overriddenMeals = [];
-      dayObj.meals.forEach((m, i) => {
+      dayObj.mealSlots.forEach((slot, i) => {
         const ov = (state.mealOverrides || {})[`d${dayIdx}_m${i}`];
+        const rec = getRecipeForSlot(dayIdx, i);
         if (state.checks[`d${dayIdx}_meal_${i}`]) {
           if (ov) {
-            overriddenMeals.push({ slot: m.slot.split(' (')[0], name: ov.name, kcal: ov.kcal || 0, p: ov.p || 0 });
+            overriddenMeals.push({ slot: slot.label.split(' (')[0], name: ov.name, kcal: ov.kcal || 0, p: ov.p || 0 });
           } else {
-            const isSwapped = !!state.activeSwaps[`d${dayIdx}_mswap_${i}`];
-            plannedChecked.push(isSwapped ? m.swap : m.title);
+            plannedChecked.push(rec.title);
           }
         }
       });
@@ -91,6 +257,7 @@
         workoutItemsTotal: prog.total,
         sessionCompleted: !!state.completedSessions[sess.id],
         targetKcal: nut.energy.targetKcal,
+        plannedMenuKcal: nut.planned.kcal,
         eatenKcal: nut.eaten.kcal,
         eatenProtein: nut.eaten.p,
         waterOz: state.waterOz[`d${dayIdx}`] || 0,
@@ -130,6 +297,7 @@
       bodyLogs: state.bodyLogs,
       dailyHistory: state.dailyHistory,
       liftNotes: state.liftNotes,
+      selectedRecipes: state.selectedRecipes,
       fullStateBackup: state
     };
     triggerDownload(`stride-monthly-backup-${todayISO}.json`, JSON.stringify(payload, null, 2), 'application/json');
@@ -155,49 +323,16 @@
         .join(' | ');
       const liftStr = Object.values(h.liftNotes || {}).join(' | ');
       rows.push([
-        esc(dt),
-        esc(h.dayName || ''),
-        esc(b.weight ?? ''),
-        esc(b.waist ?? ''),
+        esc(dt), esc(h.dayName || ''), esc(b.weight ?? ''), esc(b.waist ?? ''),
         esc(h.workoutBadge ? `${h.workoutBadge}: ${h.workoutTitle}` : ''),
         esc(h.workoutItemsTotal ? `${h.workoutItemsDone}/${h.workoutItemsTotal}` : ''),
-        esc(h.targetKcal ?? ''),
-        esc(h.eatenKcal ?? ''),
-        esc(h.eatenProtein ?? ''),
-        esc(h.waterOz ?? ''),
-        esc((h.habits || []).join('; ')),
-        esc((h.plannedMealsChecked || []).join(' | ')),
-        esc(actualStr),
-        esc(liftStr)
+        esc(h.targetKcal ?? ''), esc(h.eatenKcal ?? ''), esc(h.eatenProtein ?? ''), esc(h.waterOz ?? ''),
+        esc((h.habits || []).join('; ')), esc((h.plannedMealsChecked || []).join(' | ')),
+        esc(actualStr), esc(liftStr)
       ].join(','));
     });
     triggerDownload(`stride-monthly-summary-${todayISO}.csv`, rows.join('\n'), 'text/csv;charset=utf-8;');
   }
-
-  let activeDayIdx = todayRealIdx;
-  let activeTab = 'today';
-  let moreSection = 'grocery';
-  let openVideos = {};
-  let expandedTodayBlocks = {};
-  let openMealEditors = {}; // key: d{dayIdx}_m{i} -> true only when user clicks "Ate something else"
-  let showExtraSnackBox = false;
-  let videoFilter = 'All';
-  let videoSearch = '';
-
-  // Inline Quick Rest Timer (60s / 90s / 120s) on Train tab
-  let restTimer = { secLeft: 0, intervalId: null };
-
-  // Main WOD Clock
-  let timer = {
-    mode: 'amrap',
-    minutes: 14,
-    running: false,
-    phase: 'idle',
-    secLeft: 14 * 60,
-    elapsed: 0,
-    round: 1,
-    intervalId: null
-  };
 
   function beep(freq = 880, ms = 130) {
     try {
@@ -216,11 +351,7 @@
 
   function startQuickRest(seconds) {
     clearInterval(restTimer.intervalId);
-    if (seconds <= 0) {
-      restTimer.secLeft = 0;
-      render();
-      return;
-    }
+    if (seconds <= 0) { restTimer.secLeft = 0; render(); return; }
     restTimer.secLeft = seconds;
     beep(740, 90);
     render();
@@ -236,19 +367,6 @@
       if (el) el.textContent = restTimer.secLeft > 0 ? formatMMSS(restTimer.secLeft) : 'Ready';
       else if (restTimer.secLeft === 0) render();
     }, 1000);
-  }
-
-  function getDayData(idx) {
-    return DATA.days.find((d) => d.dayIndex === idx) || DATA.days[1];
-  }
-
-  function getSessionById(id) {
-    return DATA.sessions.find((s) => s.id === id) || DATA.sessions[0];
-  }
-
-  function getAssignedSession(dayIdx) {
-    const d = getDayData(dayIdx);
-    return getSessionById(state.daySessions[dayIdx] || d.defaultSessionId);
   }
 
   function setTimerPresetForSession(sess) {
@@ -357,94 +475,19 @@
     renderTimerSheet();
   }
 
-  // Exact Calorie & 1.0 lb/week Recomposition Math
-  function calcEnergyTargets(sess) {
-    const isRec = sess.category === 'ruck';
-    const tdee = isRec ? 2650 : 2850; // 36yo, 6'2", 203 lb + 3 WODs + 3 Runs + 1 Ruck
-    const rate = Number(state.goalLossPerWeek) || 1.0; // lb/week
-    const dailyDeficit = Math.round(rate * 500); // 3,500 kcal/lb / 7 days = 500 kcal/day per 1 lb/wk
-    const targetKcal = Math.max(1850, tdee - dailyDeficit);
-    const protein = 200;
-    const fat = isRec ? 70 : 68;
-    const carbs = Math.max(100, Math.round((targetKcal - protein * 4 - fat * 9) / 4));
-    return { tdee, rate, dailyDeficit, targetKcal, protein, carbs, fat, isRec };
-  }
-
-  function calcNutrition(dayObj, sess) {
-    const energy = calcEnergyTargets(sess);
-    let eaten = { kcal: 0, p: 0, c: 0, f: 0, count: 0 };
-    dayObj.meals.forEach((m, i) => {
-      if (state.checks[`d${dayObj.dayIndex}_meal_${i}`]) {
-        const ov = (state.mealOverrides || {})[`d${dayObj.dayIndex}_m${i}`];
-        if (ov) {
-          eaten.kcal += Number(ov.kcal) || 0;
-          eaten.p += Number(ov.p) || 0;
-        } else {
-          eaten.kcal += m.macros.kcal;
-          eaten.p += m.macros.p;
-          eaten.c += m.macros.c;
-          eaten.f += m.macros.f;
-        }
-        eaten.count += 1;
-      }
-    });
-    const extras = state.customMeals[dayObj.dayIndex] || [];
-    extras.forEach((ex) => {
-      eaten.kcal += Number(ex.kcal) || 0;
-      eaten.p += Number(ex.p) || 0;
-    });
-    const remainingKcal = energy.targetKcal - eaten.kcal;
-    return { energy, eaten, extras, remainingKcal };
-  }
-
-  function calcSessionItems(sess) {
-    let total = 0, done = 0;
-    sess.workoutBlocks.forEach((b, bi) => {
-      b.items.forEach((_, ii) => {
-        total += 1;
-        if (state.checks[`sess_${sess.id}_ex_${bi}_${ii}`]) done += 1;
-      });
-    });
-    return { total, done };
-  }
-
-  function calcGroceryCounts() {
-    let total = 0, left = 0;
-    DATA.groceryList.forEach((cat, ci) => {
-      cat.items.forEach((_, gi) => {
-        total += 1;
-        if (!state.groceries[`g_${ci}_${gi}`]) left += 1;
-      });
-    });
-    (state.customGroceries || []).forEach((cg) => {
-      total += 1;
-      if (!cg.done) left += 1;
-    });
-    return { total, left };
-  }
-
-  function calcWeeklyQuota() {
-    const counts = { wod: 0, run: 0, ruck: 0 };
-    DATA.sessions.forEach((s) => {
-      const p = calcSessionItems(s);
-      if (state.completedSessions[s.id] || (p.total > 0 && p.done === p.total)) counts[s.category] += 1;
-    });
-    return counts;
-  }
-
   function checkSvg() {
     return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
   }
 
-  function mealIconSvg(idx) {
-    const styles = [
-      { cls: 'ico-amber', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="M20 12h2"/><path d="m19.07 4.93-1.41 1.41"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M3 18h18"/></svg>` },
-      { cls: 'ico-lavender', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2h8l-1 10a4 4 0 0 1-6 0L8 2Z"/><path d="M12 14v8"/><path d="M8 22h8"/></svg>` },
-      { cls: 'ico-green', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11h16a8 8 0 0 1-16 0Z"/><path d="M12 3v4"/><path d="M8 5l1 2"/><path d="M16 5l-1 2"/></svg>` },
-      { cls: 'ico-sky', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.7 1.3 3 3 3h1v10"/><path d="M7 2v7"/><path d="M11 2v7c0 1.7-1.3 3-3 3"/><path d="M18 2v20"/><path d="M18 2c2 0 3 2 3 5s-1 5-3 5"/></svg>` },
-      { cls: 'ico-amber', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>` }
-    ];
-    const s = styles[idx % styles.length];
+  function mealIconSvg(slotType) {
+    const map = {
+      breakfast: { cls: 'ico-amber', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="M20 12h2"/><path d="m19.07 4.93-1.41 1.41"/><path d="M15.947 12.65a4 4 0 0 0-5.925-4.128"/><path d="M3 18h18"/></svg>` },
+      shake: { cls: 'ico-lavender', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2h8l-1 10a4 4 0 0 1-6 0L8 2Z"/><path d="M12 14v8"/><path d="M8 22h8"/></svg>` },
+      lunch: { cls: 'ico-green', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11h16a8 8 0 0 1-16 0Z"/><path d="M12 3v4"/><path d="M8 5l1 2"/><path d="M16 5l-1 2"/></svg>` },
+      dinner: { cls: 'ico-sky', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.7 1.3 3 3 3h1v10"/><path d="M7 2v7"/><path d="M11 2v7c0 1.7-1.3 3-3 3"/><path d="M18 2v20"/><path d="M18 2c2 0 3 2 3 5s-1 5-3 5"/></svg>` },
+      snack: { cls: 'ico-amber', svg: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>` }
+    };
+    const s = map[slotType] || map.snack;
     return `<div class="meal-badge-ico ${s.cls}">${s.svg}</div>`;
   }
 
@@ -491,61 +534,6 @@
     `;
   }
 
-  function renderActualFoodBox(dayObj, nut) {
-    const loggedHtml = nut.extras
-      .map(
-        (ex, idx) => `
-        <div class="ate-logged-item">
-          <div style="min-width:0">
-            <div class="ate-slot-tag">${ex.slot || 'Actually Ate'}</div>
-            <div class="row-title" style="font-size:0.86rem">${ex.name}</div>
-            <div class="row-meta">${ex.kcal ? `${ex.kcal} kcal` : 'No kcal entered'}${ex.p ? ` · ${ex.p} g protein` : ''}</div>
-          </div>
-          <button type="button" class="del-btn" data-delextra="${idx}" aria-label="Remove logged food">Remove</button>
-        </div>
-      `
-      )
-      .join('');
-
-    const presets = [
-      { label: '+ Ascent Whey (120 kcal)', slot: 'Snack', name: '1 scoop Ascent Whey', kcal: 120, p: 25 },
-      { label: '+ 2 Boiled Eggs (140 kcal)', slot: 'Breakfast', name: '2 Whole Eggs', kcal: 140, p: 12 },
-      { label: '+ Chicken & Rice (550 kcal)', slot: 'Lunch', name: 'Chicken & Basmati Rice Bowl', kcal: 550, p: 45 },
-      { label: '+ Coffee w/ Milk (80 kcal)', slot: 'Snack', name: 'Coffee with Milk', kcal: 80, p: 4 }
-    ];
-
-    return `
-      <div class="ate-box">
-        <div class="ate-box-title">
-          <span>What I actually ate (skipped / other)</span>
-          ${nut.extras.length ? `<span style="font-weight:600;color:var(--ink-muted)">${nut.extras.length} logged</span>` : ''}
-        </div>
-        ${loggedHtml}
-        <input type="text" id="extraName" class="field" placeholder="Type what you really ate (e.g. 2 dosas + egg curry, Chipotle bowl...)" />
-        <div class="ate-form-row three">
-          <select id="extraSlot" class="field" aria-label="Meal slot">
-            <option value="Breakfast">Breakfast</option>
-            <option value="Lunch" selected>Lunch</option>
-            <option value="Snack">Snack</option>
-            <option value="Dinner">Dinner</option>
-            <option value="Other">Other</option>
-          </select>
-          <input type="number" id="extraKcal" class="field" placeholder="kcal (opt)" />
-          <input type="number" id="extraPro" class="field" placeholder="Pro g (opt)" />
-          <button type="button" class="btn-forest" id="addExtraBtn">Add</button>
-        </div>
-        <div class="quick-chips">
-          ${presets
-            .map(
-              (pr, pi) =>
-                `<button type="button" class="quick-chip" data-presetfood="${pi}">${pr.label}</button>`
-            )
-            .join('')}
-        </div>
-      </div>
-    `;
-  }
-
   function renderInlineMealEditor(dayIdx, mealIdx, existingOv) {
     const key = `d${dayIdx}_m${mealIdx}`;
     const nameVal = (existingOv?.name || '').replace(/"/g, '&quot;');
@@ -564,9 +552,52 @@
     `;
   }
 
+  function renderActualFoodBox(dayObj, nut) {
+    const loggedHtml = nut.extras
+      .map(
+        (ex, idx) => `
+        <div class="ate-logged-item">
+          <div style="min-width:0">
+            <div class="ate-slot-tag">${ex.slot || 'Extra'}</div>
+            <div class="row-title" style="font-size:0.86rem">${ex.name}</div>
+            <div class="row-meta">${ex.kcal ? `${ex.kcal} kcal` : 'No kcal entered'}${ex.p ? ` · ${ex.p} g protein` : ''}</div>
+          </div>
+          <button type="button" class="del-btn" data-delextra="${idx}">Remove</button>
+        </div>
+      `
+      )
+      .join('');
+
+    const presets = [
+      { label: '+ Ascent Whey (120 kcal)', slot: 'Snack', name: '1 scoop Ascent Whey', kcal: 120, p: 25 },
+      { label: '+ 2 Boiled Eggs (140 kcal)', slot: 'Snack', name: '2 Whole Eggs', kcal: 140, p: 12 },
+      { label: '+ Coffee w/ Milk (80 kcal)', slot: 'Snack', name: 'Coffee with Milk', kcal: 80, p: 4 }
+    ];
+
+    return `
+      <div class="ate-box">
+        ${loggedHtml}
+        <input type="text" id="extraName" class="field" placeholder="Add extra snack or drink (e.g. Apple, Latte...)" />
+        <div class="ate-form-row three">
+          <select id="extraSlot" class="field" aria-label="Meal slot">
+            <option value="Snack" selected>Snack</option>
+            <option value="Drink">Drink</option>
+            <option value="Other">Other</option>
+          </select>
+          <input type="number" id="extraKcal" class="field" placeholder="kcal (opt)" />
+          <input type="number" id="extraPro" class="field" placeholder="Pro g (opt)" />
+          <button type="button" class="btn-forest" id="addExtraBtn">Add</button>
+        </div>
+        <div class="quick-chips">
+          ${presets.map((pr, pi) => `<button type="button" class="quick-chip" data-presetfood="${pi}">${pr.label}</button>`).join('')}
+        </div>
+      </div>
+    `;
+  }
+
   function renderTodayTab(dayObj, sess) {
     const nut = calcNutrition(dayObj, sess);
-    const groc = calcGroceryCounts();
+    const groc = calcGroceryCounts('week');
     const e = nut.energy;
 
     const blockCount = sess.workoutBlocks.length;
@@ -605,36 +636,38 @@
       })
       .join('');
 
-    const totalChecklist = blockCount + dayObj.meals.length;
+    const totalChecklist = blockCount + dayObj.mealSlots.length;
     const doneChecklist = blocksDone + nut.eaten.count;
     const pctDone = Math.round((doneChecklist / Math.max(1, totalChecklist)) * 100);
 
-    const mealRows = dayObj.meals
-      .map((m, i) => {
+    const mealRows = dayObj.mealSlots
+      .map((slot, i) => {
         const k = `d${dayObj.dayIndex}_meal_${i}`;
-        const swapKey = `d${dayObj.dayIndex}_mswap_${i}`;
         const ovKey = `d${dayObj.dayIndex}_m${i}`;
+        const rec = getRecipeForSlot(dayObj.dayIndex, i);
         const ov = (state.mealOverrides || {})[ovKey];
         const isEditing = !!openMealEditors[ovKey];
-        const isSwapped = !!state.activeSwaps[swapKey];
         const done = !!state.checks[k];
-        const shortSlot = m.slot.split(' (')[0];
-        const displayTitle = ov ? ov.name : isSwapped ? m.swap : m.title;
+        const shortSlot = slot.label.split(' (')[0];
+        const swapLbl = slot.slotType === 'shake' ? '⇄ Change shake' : '⇄ Swap meal';
+        const displayTitle = ov ? ov.name : rec.title;
         const metaLine = ov
           ? `${shortSlot} · Actually ate${ov.kcal ? ` · ${ov.kcal} kcal` : ''}${ov.p ? ` · ${ov.p} g protein` : ''}`
-          : `${shortSlot} · ${m.macros.kcal} kcal · ${m.macros.p} g protein${isSwapped ? ' · Swapped' : ''}`;
+          : `${shortSlot} · ${rec.macros.kcal} kcal · ${rec.macros.p} g protein · ${rec.prepTime}`;
         return `
           <div class="check-row ${done ? 'done' : ''}" style="align-items:flex-start">
             <div class="row-left">
-              ${mealIconSvg(i)}
+              ${mealIconSvg(slot.slotType)}
               <div style="flex:1">
                 <div data-check="${k}">
                   <div class="row-meta">${metaLine}</div>
                   <div class="row-title">${displayTitle}</div>
                 </div>
-                <div class="inline-actions" style="margin-top:5px">
-                  <button type="button" class="mini-pill" data-openov="${ovKey}">${ov ? '✎ Edit what I ate' : '✎ Ate something else'}</button>
-                  ${ov ? `<button type="button" class="mini-pill" data-clearov="${ovKey}">↩ Restore plan</button>` : ''}
+                <div class="inline-actions" style="margin-top:6px">
+                  ${!ov ? `<button type="button" class="mini-pill" data-viewrecipe="${rec.id}" data-rday="${dayObj.dayIndex}" data-rslot="${i}">View recipe</button>` : ''}
+                  ${!ov ? `<button type="button" class="mini-pill" data-swapslot="${i}" data-swapday="${dayObj.dayIndex}">${swapLbl}</button>` : ''}
+                  <button type="button" class="mini-pill" data-openov="${ovKey}">${ov ? '✎ Edit' : '✎ Ate something else'}</button>
+                  ${ov ? `<button type="button" class="mini-pill" data-clearov="${ovKey}">↩ Restore</button>` : ''}
                 </div>
                 ${isEditing ? renderInlineMealEditor(dayObj.dayIndex, i, ov) : ''}
               </div>
@@ -673,7 +706,7 @@
       <section class="pace-strip" data-goto="progress" style="cursor:pointer" title="Tap to adjust your weekly fat-loss pace">
         <div>
           <div class="pace-val">${e.targetKcal.toLocaleString()} kcal</div>
-          <div class="pace-lbl">Daily Eat Target</div>
+          <div class="pace-lbl">Target (Menu: ${nut.planned.kcal})</div>
         </div>
         <div>
           <div class="pace-val">-${e.dailyDeficit} kcal</div>
@@ -692,7 +725,7 @@
           </div>
           <div>
             <div class="grocery-title">Grocery list</div>
-            <div class="grocery-sub">Indian & Mediterranean weekly staples</div>
+            <div class="grocery-sub">Auto-updated from your chosen meals & shakes</div>
           </div>
         </div>
         <div class="grocery-count">${groc.left} of ${groc.total} left</div>
@@ -724,7 +757,7 @@
           <section class="card">
             <div class="card-head">
               <h2 class="card-title">Meals</h2>
-              <button type="button" class="text-link" data-goto="meals">Recipes & swaps</button>
+              <button type="button" class="text-link" data-goto="meals">All 21 recipes</button>
             </div>
             <div class="row-list">${mealRows}</div>
             <div class="macro-summary">
@@ -741,7 +774,7 @@
               <div>
                 <div class="macro-big">${nut.remainingKcal >= 0 ? nut.remainingKcal : '+' + Math.abs(nut.remainingKcal)}</div>
                 <div class="macro-cap">${nut.remainingKcal >= 0 ? 'kcal left' : 'kcal over'}</div>
-                <div class="prog-track"><div class="prog-fill sky" style="width:${Math.min(100, Math.round((nut.eaten.count / dayObj.meals.length) * 100))}%"></div></div>
+                <div class="prog-track"><div class="prog-fill sky" style="width:${Math.min(100, Math.round((nut.eaten.count / dayObj.mealSlots.length) * 100))}%"></div></div>
               </div>
             </div>
           </section>
@@ -790,7 +823,7 @@
             const vk = `${sess.id}_${bi}_${ii}`;
             const isOpen = !!openVideos[vk];
             const savedNote = state.liftNotes[vk] || '';
-            const showLogger = bi === 1 || bi === 2; // Strength & WOD / Run logging
+            const showLogger = bi === 1 || bi === 2;
             return `
               <div class="check-row ${done ? 'done' : ''}" style="align-items:flex-start">
                 <div class="row-left" style="flex-direction:column;gap:2px">
@@ -874,29 +907,31 @@
     const nut = calcNutrition(dayObj, sess);
     const e = nut.energy;
 
-    const mealCards = dayObj.meals
-      .map((m, i) => {
+    const mealCards = dayObj.mealSlots
+      .map((slot, i) => {
         const ck = `d${dayObj.dayIndex}_meal_${i}`;
-        const swapKey = `d${dayObj.dayIndex}_mswap_${i}`;
         const ovKey = `d${dayObj.dayIndex}_m${i}`;
+        const rec = getRecipeForSlot(dayObj.dayIndex, i);
         const ov = (state.mealOverrides || {})[ovKey];
         const isEditing = !!openMealEditors[ovKey];
         const done = !!state.checks[ck];
-        const isSwapped = !!state.activeSwaps[swapKey];
+        const swapLbl = slot.slotType === 'shake' ? '⇄ Change shake' : '⇄ Swap meal';
         const macroPill = ov
           ? `${ov.p ? ov.p + 'g P · ' : ''}${ov.kcal ? ov.kcal + ' kcal' : 'Custom meal logged'}`
-          : `${m.macros.p}g P · ${m.macros.kcal} kcal · ${m.macros.c}g C · ${m.macros.f}g F`;
+          : `${rec.macros.p}g P · ${rec.macros.kcal} kcal · ${rec.macros.c}g C · ${rec.macros.f}g F`;
+
         return `
           <div class="check-row ${done ? 'done' : ''}" style="align-items:flex-start">
             <div class="row-left">
-              ${mealIconSvg(i)}
+              ${mealIconSvg(slot.slotType)}
               <div style="flex:1">
-                <div class="row-meta">${m.slot} · ${ov ? 'Actually Ate' : isSwapped ? 'Swapped Option' : m.cuisine}</div>
-                <div class="row-title">${ov ? ov.name : isSwapped ? m.swap : m.title}</div>
-                <div class="row-sub">${ov ? 'Replaced suggested meal (' + m.title + ').' : isSwapped ? 'Same target protein & calories as primary meal (' + m.title + ').' : m.details}</div>
+                <div class="row-meta">${slot.label} · ${ov ? 'Actually Ate' : `${rec.cuisine} · ${rec.prepTime}`}</div>
+                <div class="row-title">${ov ? ov.name : rec.title}</div>
+                <div class="row-sub">${ov ? 'Replaced planned recipe (' + rec.title + ').' : rec.summary}</div>
                 <div class="inline-actions">
                   <span class="mini-pill" style="cursor:default">${macroPill}</span>
-                  ${!ov ? `<button type="button" class="mini-pill" data-swaptoggle="${swapKey}">${isSwapped ? '↩ Back to primary' : '⇄ Swap Indian ↔ Med'}</button>` : ''}
+                  ${!ov ? `<button type="button" class="mini-pill" data-viewrecipe="${rec.id}" data-rday="${dayObj.dayIndex}" data-rslot="${i}">View recipe</button>` : ''}
+                  ${!ov ? `<button type="button" class="mini-pill" data-swapslot="${i}" data-swapday="${dayObj.dayIndex}">${swapLbl}</button>` : ''}
                   <button type="button" class="mini-pill" data-openov="${ovKey}">${ov ? '✎ Edit' : '✎ Ate something else'}</button>
                   ${ov ? `<button type="button" class="mini-pill" data-clearov="${ovKey}">↩ Restore plan</button>` : ''}
                 </div>
@@ -909,42 +944,16 @@
       })
       .join('');
 
-    const extrasHtml = nut.extras
-      .map(
-        (ex, idx) => `
-        <div class="recovery-row" style="padding:8px 0">
-          <div>
-            <div class="row-title" style="font-size:0.85rem">${ex.name}</div>
-            <div class="row-meta">${ex.kcal} kcal · ${ex.p} g protein</div>
-          </div>
-          <button type="button" class="del-btn" data-delextra="${idx}">Remove</button>
-        </div>
-      `
-      )
-      .join('');
-
-    const shakesHtml = DATA.vitamixShakes
-      .map(
-        (s) => `
-        <div class="check-row" style="cursor:default;align-items:flex-start">
-          <div class="row-left">
-            ${mealIconSvg(1)}
-            <div style="flex:1">
-              <div class="row-meta">${s.timing} · ${s.macros.p}g protein · ${s.macros.kcal} kcal</div>
-              <div class="row-title">${s.name}</div>
-              <ul style="margin:6px 0 6px;padding-left:16px;font-size:0.8rem;color:var(--ink-muted)">
-                ${s.ingredients.map((ing) => `<li>${ing}</li>`).join('')}
-              </ul>
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-                <div class="row-meta" style="color:var(--forest-mid);font-weight:600">${s.blend}</div>
-                <button type="button" class="mini-pill" data-logshake="${s.id}">+ Log shake today</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      `
-      )
-      .join('');
+    // Full Recipe Vault Browser
+    const filters = [
+      { id: 'all', label: 'All (21)' },
+      { id: 'breakfast', label: 'Breakfasts (5)' },
+      { id: 'shake', label: 'Vitamix Shakes (4)' },
+      { id: 'lunch', label: 'Lunches (4)' },
+      { id: 'dinner', label: 'Dinners (5)' },
+      { id: 'snack', label: 'Snacks (3)' }
+    ];
+    const allRecs = Object.values(DATA.recipes).filter((r) => recipeBrowseFilter === 'all' || r.slotType === recipeBrowseFilter);
 
     return `
       ${renderDateHeader()}
@@ -953,7 +962,7 @@
         <div class="card-head">
           <div>
             <h2 class="card-title">${dayObj.name} meals</h2>
-            <div class="row-meta">Daily burn ~${e.tdee} kcal · Target ${e.targetKcal} kcal (-${e.dailyDeficit} deficit = ${e.rate.toFixed(1)} lb/wk loss)</div>
+            <div class="row-meta">Menu total: ${nut.planned.kcal} kcal · ${nut.planned.p} g protein (Target: ${e.targetKcal} kcal for ${e.rate.toFixed(1)} lb/wk)</div>
           </div>
         </div>
         <div class="macro-summary" style="border-top:0;margin-top:0;padding-top:4px;padding-bottom:12px;border-bottom:1px solid #f0f2ec">
@@ -973,8 +982,33 @@
       </section>
 
       <section class="card">
-        <div class="card-head"><h2 class="card-title">Vitamix 5200 + Ascent Whey recipes</h2></div>
-        <div class="row-list">${shakesHtml}</div>
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Full Recipe Library</h2>
+            <div class="row-meta">Tap any recipe for exact quantities, prep time & cooking steps</div>
+          </div>
+        </div>
+        <div class="chip-bar">
+          ${filters.map((f) => `<button type="button" class="chip ${recipeBrowseFilter === f.id ? 'active' : ''}" data-rfilter="${f.id}">${f.label}</button>`).join('')}
+        </div>
+        <div class="row-list">
+          ${allRecs
+            .map(
+              (r) => `
+              <div class="check-row" data-viewrecipe="${r.id}">
+                <div class="row-left">
+                  ${mealIconSvg(r.slotType)}
+                  <div>
+                    <div class="row-meta">${r.cuisine} · ${r.prepTime} · ${r.macros.kcal} kcal · ${r.macros.p} g protein</div>
+                    <div class="row-title">${r.title}</div>
+                  </div>
+                </div>
+                <span class="mini-pill">Recipe ▸</span>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
       </section>
     `;
   }
@@ -1009,16 +1043,10 @@
             `
             )
             .join('')}
-          <!-- Target pace dashed line -->
           <line x1="${xOf(0)}" y1="${yOf(startW)}" x2="${xOf(weeks)}" y2="${yOf(endTarget)}" stroke="#8ab89d" stroke-width="2" stroke-dasharray="5 4" />
           <text x="${xOf(weeks) - 2}" y="${yOf(endTarget) - 6}" text-anchor="end" font-size="10" font-weight="700" fill="#1d543c">Goal: ${endTarget} lb</text>
-          <!-- Actual logged line -->
           ${pts.length > 1 ? `<polyline points="${poly}" fill="none" stroke="#133c2a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />` : ''}
-          ${pts
-            .map(
-              (p) => `<circle cx="${p.x}" cy="${p.y}" r="4.5" fill="#d96b38" stroke="#ffffff" stroke-width="2" />`
-            )
-            .join('')}
+          ${pts.map((p) => `<circle cx="${p.x}" cy="${p.y}" r="4.5" fill="#d96b38" stroke="#ffffff" stroke-width="2" />`).join('')}
           <text x="${xOf(0)}" y="${H - 6}" font-size="10" fill="#66756b">Wk 0</text>
           <text x="${xOf(6)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="#66756b">Wk 6</text>
           <text x="${xOf(12)}" y="${H - 6}" text-anchor="end" font-size="10" fill="#66756b">Wk 12</text>
@@ -1040,10 +1068,9 @@
     const rows = logs
       .slice()
       .reverse()
-      .map(
-        (l, revIdx) => {
-          const origIdx = logs.length - 1 - revIdx;
-          return `
+      .map((l, revIdx) => {
+        const origIdx = logs.length - 1 - revIdx;
+        return `
           <div class="recovery-row">
             <span class="row-meta" style="font-size:0.83rem">${l.date}</span>
             <div style="display:flex;align-items:center;gap:8px">
@@ -1052,8 +1079,7 @@
             </div>
           </div>
         `;
-        }
-      )
+      })
       .join('');
 
     return `
@@ -1077,24 +1103,15 @@
         <div class="slider-wrap">
           <input type="range" id="paceSlider" min="0.5" max="1.5" step="0.25" value="${rate}" />
           <div style="display:flex;justify-content:space-between;font-size:0.72rem;color:var(--ink-muted)">
-            <span>0.5 lb/wk (Slow Recomp)</span>
+            <span>0.5 lb/wk</span>
             <span style="font-weight:700;color:var(--forest)">1.0 lb/wk (Recommended)</span>
-            <span>1.5 lb/wk (Aggressive)</span>
+            <span>1.5 lb/wk</span>
           </div>
         </div>
         <div class="macro-summary" style="margin-top:10px">
-          <div>
-            <div class="macro-big">${trainKcal}</div>
-            <div class="macro-cap">Training / Run kcal</div>
-          </div>
-          <div>
-            <div class="macro-big">${recKcal}</div>
-            <div class="macro-cap">Recovery Ruck kcal</div>
-          </div>
-          <div>
-            <div class="macro-big">-${dailyDef}</div>
-            <div class="macro-cap">Daily kcal deficit</div>
-          </div>
+          <div><div class="macro-big">${trainKcal}</div><div class="macro-cap">Training / Run kcal</div></div>
+          <div><div class="macro-big">${recKcal}</div><div class="macro-cap">Recovery Ruck kcal</div></div>
+          <div><div class="macro-big">-${dailyDef}</div><div class="macro-cap">Daily kcal deficit</div></div>
         </div>
       </section>
 
@@ -1115,7 +1132,7 @@
           <span class="row-meta" style="font-weight:700">${Object.keys(state.dailyHistory || {}).length} day(s) archived</span>
         </div>
         <div class="row-sub" style="margin-bottom:12px">
-          Every day's checked meals, "What I actually ate" entries, workouts, lift scores, and weigh-ins are archived automatically by date. Download after a month to review in Excel/Sheets or upload the JSON to adjust your next month's plan.
+          Every day's meals, swaps, "Ate something else" logs, workouts, lift scores, and weigh-ins archive automatically by date. Download after a month to review in Excel/Sheets or upload the JSON to adjust your next month's plan.
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <button type="button" class="btn-forest" id="exportCsvBtn">Download CSV (Spreadsheet)</button>
@@ -1129,7 +1146,7 @@
 
       <section class="card">
         <div class="card-head"><h2 class="card-title">Weekly training cadence</h2></div>
-        <div class="row-sub" style="margin-bottom:10px">Advance week number or reset weekly checkmarks every Monday (your past daily history stays safely archived for monthly export).</div>
+        <div class="row-sub" style="margin-bottom:10px">Advance week number or reset weekly checkmarks every Monday (past daily history stays archived for monthly export).</div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <button type="button" class="btn-soft" id="prevWeekBtn">Week -1</button>
           <span style="font-size:0.86rem;font-weight:700">Week ${state.weekNum || 1} of 12</span>
@@ -1149,6 +1166,10 @@
 
     let bodyHtml = '';
     if (moreSection === 'grocery') {
+      const dynamicGroups = buildDynamicGroceryList(groceryScope);
+      const counts = calcGroceryCounts(groceryScope);
+      const dayObj = getDayData(activeDayIdx);
+
       const customList = (state.customGroceries || [])
         .map(
           (cg, idx) => `
@@ -1164,27 +1185,37 @@
       bodyHtml = `
         <section class="card">
           <div class="card-head">
-            <h2 class="card-title">Weekly grocery list</h2>
+            <div>
+              <h2 class="card-title">Dynamic grocery list</h2>
+              <div class="row-meta">${counts.left} of ${counts.total} left · Updates automatically whenever you swap meals or shakes</div>
+            </div>
             <button type="button" class="text-link" id="clearGroceryBtn">Reset checks</button>
+          </div>
+          <div class="chip-bar" style="margin-bottom:12px">
+            <button type="button" class="chip ${groceryScope === 'week' ? 'active' : ''}" data-gscope="week">Full week (All 7 days)</button>
+            <button type="button" class="chip ${groceryScope === 'day' ? 'active' : ''}" data-gscope="day">${dayObj.name} only</button>
           </div>
           <div style="display:flex;gap:8px;margin-bottom:14px">
             <input type="text" id="newGroceryInp" class="field" placeholder="Add your own item (e.g. Cilantro, Coffee)" />
             <button type="button" class="btn-forest" id="addGroceryBtn">Add</button>
           </div>
           ${customList ? `<div style="margin-bottom:14px"><div class="row-meta" style="font-weight:750;text-transform:uppercase;color:var(--forest-mid);margin-bottom:4px">My Custom Items</div>${customList}</div>` : ''}
-          ${DATA.groceryList
+          ${dynamicGroups
             .map(
-              (cat, ci) => `
+              (cat) => `
               <div style="margin-bottom:14px">
                 <div class="row-meta" style="font-weight:750;text-transform:uppercase;letter-spacing:0.04em;margin-bottom:4px;color:var(--forest-mid)">${cat.category}</div>
                 <div class="row-list">
                   ${cat.items
-                    .map((item, gi) => {
-                      const gk = `g_${ci}_${gi}`;
-                      const checked = !!state.groceries[gk];
+                    .map((it) => {
+                      const checked = !!state.groceries[it.gKey];
+                      const uniqueQtys = Array.from(new Set(it.qtys)).slice(0, 3).join(' · ');
                       return `
-                        <div class="check-row ${checked ? 'done' : ''}" data-grocery="${gk}" style="padding:9px 0">
-                          <div class="row-title" style="font-weight:600;font-size:0.86rem">${item}</div>
+                        <div class="check-row ${checked ? 'done' : ''}" data-grocery="${it.gKey.replace(/"/g, '&quot;')}" style="padding:9px 0">
+                          <div style="flex:1">
+                            <div class="row-title" style="font-weight:600;font-size:0.86rem">${it.gKey}</div>
+                            <div class="groc-qty-sub">${it.count} ${it.count === 1 ? 'meal' : 'meals'} (${uniqueQtys})</div>
+                          </div>
                           <button type="button" class="radio-check">${checkSvg()}</button>
                         </div>
                       `;
@@ -1278,6 +1309,107 @@
     `;
   }
 
+  // ===== MODAL SHEETS =====
+  function openRecipeSheet(recipeId, dayIdxOpt, slotIdxOpt) {
+    const rec = DATA.recipes[recipeId];
+    if (!rec) return;
+    document.getElementById('recipeSheetMeta').textContent = `${rec.cuisine} · Prep & cook: ${rec.prepTime} · 1 serving`;
+    document.getElementById('recipeSheetTitle').textContent = rec.title;
+    const body = document.getElementById('recipeSheetBody');
+    const canSwap = dayIdxOpt !== undefined && slotIdxOpt !== undefined && !isNaN(dayIdxOpt) && !isNaN(slotIdxOpt);
+    const swapText = rec.slotType === 'shake' ? '⇄ Change to another shake' : '⇄ Swap for another meal';
+
+    body.innerHTML = `
+      <div class="recipe-macros">
+        <div class="recipe-macro-box"><div class="recipe-macro-val">${rec.macros.kcal}</div><div class="recipe-macro-lbl">kcal</div></div>
+        <div class="recipe-macro-box"><div class="recipe-macro-val">${rec.macros.p}g</div><div class="recipe-macro-lbl">Protein</div></div>
+        <div class="recipe-macro-box"><div class="recipe-macro-val">${rec.macros.c}g</div><div class="recipe-macro-lbl">Carbs</div></div>
+        <div class="recipe-macro-box"><div class="recipe-macro-val">${rec.macros.f}g</div><div class="recipe-macro-lbl">Fat</div></div>
+      </div>
+
+      <div class="recipe-sec-title">Ingredients</div>
+      <ul class="ing-list">
+        ${rec.ingredients.map((ing) => `<li><span class="ing-qty">${ing.qty}</span><span>${ing.item}</span></li>`).join('')}
+      </ul>
+
+      <div class="recipe-sec-title">Step-by-step instructions</div>
+      <ol class="step-list">
+        ${rec.steps.map((st) => `<li>${st}</li>`).join('')}
+      </ol>
+
+      ${
+        canSwap
+          ? `<div style="margin-top:16px;display:flex;justify-content:flex-end">
+              <button type="button" class="btn-soft" id="recipeSheetSwapBtn">${swapText}</button>
+            </div>`
+          : ''
+      }
+    `;
+
+    if (canSwap) {
+      document.getElementById('recipeSheetSwapBtn').addEventListener('click', () => {
+        document.getElementById('recipeSheet').classList.add('hidden');
+        openMealSwapSheet(dayIdxOpt, slotIdxOpt);
+      });
+    }
+    document.getElementById('recipeSheet').classList.remove('hidden');
+  }
+
+  function openMealSwapSheet(dayIdx, slotIdx) {
+    const dayObj = getDayData(dayIdx);
+    const slot = dayObj.mealSlots[slotIdx];
+    const currentRec = getRecipeForSlot(dayIdx, slotIdx);
+    const options = getRecipesBySlotType(slot.slotType);
+
+    document.getElementById('mealSwapMeta').textContent = `${dayObj.name} · ${slot.label}`;
+    document.getElementById('mealSwapTitle').textContent = slot.slotType === 'shake' ? 'Choose a protein shake' : `Choose an alternative ${slot.slotType}`;
+
+    const body = document.getElementById('mealSwapBody');
+    body.innerHTML = `
+      <div class="row-sub" style="margin-bottom:10px">Calories, protein, and your grocery list update automatically when you pick a new option.</div>
+      ${options
+        .map((opt) => {
+          const isSel = opt.id === currentRec.id;
+          return `
+            <div class="session-opt ${isSel ? 'selected' : ''}" data-pickrecipe="${opt.id}" role="button" tabindex="0">
+              <div style="flex:1">
+                <div class="session-tag">${opt.cuisine} · ${opt.prepTime} · ${opt.macros.kcal} kcal · ${opt.macros.p}g protein</div>
+                <div class="row-title" style="margin-top:2px">${opt.title}</div>
+                <div class="row-sub" style="margin-top:2px">${opt.summary}</div>
+              </div>
+              <div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px">
+                <span style="font-size:0.75rem;font-weight:750;color:var(--forest)">${isSel ? 'Selected' : 'Use'}</span>
+                <button type="button" class="mini-pill" data-previewrec="${opt.id}" style="font-size:0.69rem;padding:3px 8px">Recipe</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('')}
+    `;
+
+    body.querySelectorAll('[data-previewrec]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        document.getElementById('mealSwapSheet').classList.add('hidden');
+        openRecipeSheet(btn.dataset.previewrec, dayIdx, slotIdx);
+      });
+    });
+
+    body.querySelectorAll('[data-pickrecipe]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const rid = el.dataset.pickrecipe;
+        if (!state.selectedRecipes) state.selectedRecipes = {};
+        state.selectedRecipes[`d${dayIdx}_s${slotIdx}`] = rid;
+        if (state.mealOverrides) delete state.mealOverrides[`d${dayIdx}_m${slotIdx}`];
+        saveState();
+        document.getElementById('mealSwapSheet').classList.add('hidden');
+        render();
+      });
+    });
+
+    document.getElementById('mealSwapSheet').classList.remove('hidden');
+  }
+
   function renderTimerSheet() {
     const info = getClockStrings();
     const sess = getAssignedSession(activeDayIdx);
@@ -1292,36 +1424,18 @@
       <div class="timer-clock" id="modalClockVal">${info.clock}</div>
       <div class="timer-status" id="modalClockStatus">${info.status}</div>
       <div class="timer-controls">
-        ${
-          timer.mode !== 'tabata'
-            ? `<input type="number" min="1" max="90" value="${timer.minutes}" id="modalTimerMin" class="field" style="width:74px;text-align:center" />`
-            : ''
-        }
+        ${timer.mode !== 'tabata' ? `<input type="number" min="1" max="90" value="${timer.minutes}" id="modalTimerMin" class="field" style="width:74px;text-align:center" />` : ''}
         <button type="button" class="btn-forest" id="modalStartBtn">${timer.running ? 'Pause' : 'Start'}</button>
         <button type="button" class="btn-soft" id="modalResetBtn">Reset</button>
       </div>
     `;
-
     body.querySelectorAll('[data-tmode]').forEach((el) => {
-      el.addEventListener('click', () => {
-        timer.mode = el.dataset.tmode;
-        resetTimerClock();
-        renderTimerSheet();
-      });
+      el.addEventListener('click', () => { timer.mode = el.dataset.tmode; resetTimerClock(); renderTimerSheet(); });
     });
     const minEl = document.getElementById('modalTimerMin');
-    if (minEl) {
-      minEl.addEventListener('change', () => {
-        timer.minutes = Math.max(1, Math.min(90, Number(minEl.value) || 12));
-        resetTimerClock();
-        renderTimerSheet();
-      });
-    }
+    if (minEl) minEl.addEventListener('change', () => { timer.minutes = Math.max(1, Math.min(90, Number(minEl.value) || 12)); resetTimerClock(); renderTimerSheet(); });
     document.getElementById('modalStartBtn').addEventListener('click', toggleTimer);
-    document.getElementById('modalResetBtn').addEventListener('click', () => {
-      resetTimerClock();
-      renderTimerSheet();
-    });
+    document.getElementById('modalResetBtn').addEventListener('click', () => { resetTimerClock(); renderTimerSheet(); });
   }
 
   function renderSwapSheet() {
@@ -1350,7 +1464,6 @@
         })
         .join('')}
     `;
-
     body.querySelectorAll('[data-picksess]').forEach((el) => {
       el.addEventListener('click', () => {
         const sid = el.dataset.picksess;
@@ -1363,15 +1476,8 @@
     });
   }
 
-  function openSwapSheet() {
-    renderSwapSheet();
-    document.getElementById('swapSheet').classList.remove('hidden');
-  }
-
-  function openTimerSheet() {
-    renderTimerSheet();
-    document.getElementById('timerSheet').classList.remove('hidden');
-  }
+  function openSwapSheet() { renderSwapSheet(); document.getElementById('swapSheet').classList.remove('hidden'); }
+  function openTimerSheet() { renderTimerSheet(); document.getElementById('timerSheet').classList.remove('hidden'); }
 
   function render() {
     const dayObj = getDayData(activeDayIdx);
@@ -1423,6 +1529,31 @@
       render();
     });
 
+    main.querySelectorAll('[data-viewrecipe]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const rid = el.dataset.viewrecipe;
+        const rDay = el.dataset.rday !== undefined ? Number(el.dataset.rday) : undefined;
+        const rSlot = el.dataset.rslot !== undefined ? Number(el.dataset.rslot) : undefined;
+        openRecipeSheet(rid, rDay, rSlot);
+      });
+    });
+
+    main.querySelectorAll('[data-swapslot]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openMealSwapSheet(Number(el.dataset.swapday), Number(el.dataset.swapslot));
+      });
+    });
+
+    main.querySelectorAll('[data-rfilter]').forEach((el) => {
+      el.addEventListener('click', () => { recipeBrowseFilter = el.dataset.rfilter; render(); });
+    });
+
+    main.querySelectorAll('[data-gscope]').forEach((el) => {
+      el.addEventListener('click', () => { groceryScope = el.dataset.gscope; render(); });
+    });
+
     main.querySelectorAll('[data-expandblock]').forEach((el) => {
       el.addEventListener('click', (e) => {
         if (e.target.closest('a')) return;
@@ -1438,9 +1569,7 @@
         const bi = Number(el.dataset.toggleblock);
         const block = sess.workoutBlocks[bi];
         const allDone = block.items.every((_, ii) => !!state.checks[`sess_${sess.id}_ex_${bi}_${ii}`]);
-        block.items.forEach((_, ii) => {
-          state.checks[`sess_${sess.id}_ex_${bi}_${ii}`] = !allDone;
-        });
+        block.items.forEach((_, ii) => { state.checks[`sess_${sess.id}_ex_${bi}_${ii}`] = !allDone; });
         saveState();
         render();
       });
@@ -1448,50 +1577,9 @@
 
     main.querySelectorAll('[data-check]').forEach((el) => {
       el.addEventListener('click', (e) => {
-        if (e.target.closest('a, input, [data-vidtoggle], [data-swaptoggle]')) return;
+        if (e.target.closest('a, input, [data-vidtoggle], [data-viewrecipe], [data-swapslot], [data-openov], [data-clearov]')) return;
         const k = el.dataset.check;
         state.checks[k] = !state.checks[k];
-        saveState();
-        render();
-      });
-    });
-
-    main.querySelectorAll('[data-liftnote]').forEach((el) => {
-      el.addEventListener('input', () => {
-        state.liftNotes[el.dataset.liftnote] = el.value;
-        saveState();
-      });
-    });
-
-    main.querySelectorAll('[data-rest]').forEach((el) => {
-      el.addEventListener('click', () => startQuickRest(Number(el.dataset.rest)));
-    });
-
-    main.querySelectorAll('[data-habit]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const k = el.dataset.habit;
-        state.habits[k] = !state.habits[k];
-        saveState();
-        render();
-      });
-    });
-
-    main.querySelectorAll('[data-swaptoggle]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const k = el.dataset.swaptoggle;
-        state.activeSwaps[k] = !state.activeSwaps[k];
-        saveState();
-        render();
-      });
-    });
-
-    main.querySelectorAll('[data-logshake]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const shake = DATA.vitamixShakes.find((s) => s.id === el.dataset.logshake);
-        if (!shake) return;
-        if (!state.customMeals[dayObj.dayIndex]) state.customMeals[dayObj.dayIndex] = [];
-        state.customMeals[dayObj.dayIndex].push({ name: shake.name, kcal: shake.macros.kcal, p: shake.macros.p });
         saveState();
         render();
       });
@@ -1549,46 +1637,25 @@
     });
 
     const toggleExtraBtn = document.getElementById('toggleExtraBoxBtn');
-    if (toggleExtraBtn) {
-      toggleExtraBtn.addEventListener('click', () => {
-        showExtraSnackBox = !showExtraSnackBox;
-        render();
-      });
-    }
+    if (toggleExtraBtn) toggleExtraBtn.addEventListener('click', () => { showExtraSnackBox = !showExtraSnackBox; render(); });
 
     const submitExtraFood = () => {
-      const nameEl = document.getElementById('extraName');
-      const slotEl = document.getElementById('extraSlot');
-      const kcalEl = document.getElementById('extraKcal');
-      const proEl = document.getElementById('extraPro');
-      const name = (nameEl?.value || '').trim();
+      const name = (document.getElementById('extraName')?.value || '').trim();
       if (!name) return;
-      const slot = slotEl ? slotEl.value : 'Actually Ate';
-      const kcal = parseInt(kcalEl?.value, 10) || 0;
-      const p = parseInt(proEl?.value, 10) || 0;
+      const slot = document.getElementById('extraSlot')?.value || 'Extra';
+      const kcal = parseInt(document.getElementById('extraKcal')?.value, 10) || 0;
+      const p = parseInt(document.getElementById('extraPro')?.value, 10) || 0;
       if (!state.customMeals[dayObj.dayIndex]) state.customMeals[dayObj.dayIndex] = [];
       state.customMeals[dayObj.dayIndex].push({ slot, name, kcal, p });
       saveState();
       render();
     };
-
     const addExtraBtn = document.getElementById('addExtraBtn');
     if (addExtraBtn) addExtraBtn.addEventListener('click', submitExtraFood);
 
-    const extraNameInp = document.getElementById('extraName');
-    if (extraNameInp) {
-      extraNameInp.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          submitExtraFood();
-        }
-      });
-    }
-
     const foodPresets = [
       { slot: 'Snack', name: '1 scoop Ascent Whey', kcal: 120, p: 25 },
-      { slot: 'Breakfast', name: '2 Whole Eggs', kcal: 140, p: 12 },
-      { slot: 'Lunch', name: 'Chicken & Basmati Rice Bowl', kcal: 550, p: 45 },
+      { slot: 'Snack', name: '2 Whole Eggs', kcal: 140, p: 12 },
       { slot: 'Snack', name: 'Coffee with Milk', kcal: 80, p: 4 }
     ];
     main.querySelectorAll('[data-presetfood]').forEach((el) => {
@@ -1605,43 +1672,36 @@
     main.querySelectorAll('[data-delextra]').forEach((el) => {
       el.addEventListener('click', () => {
         const idx = Number(el.dataset.delextra);
-        if (state.customMeals[dayObj.dayIndex]) {
-          state.customMeals[dayObj.dayIndex].splice(idx, 1);
-          saveState();
-          render();
-        }
+        if (state.customMeals[dayObj.dayIndex]) { state.customMeals[dayObj.dayIndex].splice(idx, 1); saveState(); render(); }
       });
+    });
+
+    main.querySelectorAll('[data-liftnote]').forEach((el) => {
+      el.addEventListener('input', () => { state.liftNotes[el.dataset.liftnote] = el.value; saveState(); });
+    });
+
+    main.querySelectorAll('[data-rest]').forEach((el) => {
+      el.addEventListener('click', () => startQuickRest(Number(el.dataset.rest)));
+    });
+
+    main.querySelectorAll('[data-habit]').forEach((el) => {
+      el.addEventListener('click', () => { state.habits[el.dataset.habit] = !state.habits[el.dataset.habit]; saveState(); render(); });
     });
 
     main.querySelectorAll('[data-vidtoggle]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const k = el.dataset.vidtoggle;
-        openVideos[k] = !openVideos[k];
-        render();
-      });
+      el.addEventListener('click', (e) => { e.stopPropagation(); openVideos[el.dataset.vidtoggle] = !openVideos[el.dataset.vidtoggle]; render(); });
     });
 
     main.querySelectorAll('[data-goto]').forEach((el) => {
-      el.addEventListener('click', () => {
-        activeTab = el.dataset.goto;
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-        render();
-      });
+      el.addEventListener('click', () => { activeTab = el.dataset.goto; window.scrollTo({ top: 0, behavior: 'smooth' }); render(); });
     });
 
     main.querySelectorAll('[data-more]').forEach((el) => {
-      el.addEventListener('click', () => {
-        moreSection = el.dataset.more;
-        render();
-      });
+      el.addEventListener('click', () => { moreSection = el.dataset.more; render(); });
     });
 
     main.querySelectorAll('[data-vfilter]').forEach((el) => {
-      el.addEventListener('click', () => {
-        videoFilter = el.dataset.vfilter;
-        render();
-      });
+      el.addEventListener('click', () => { videoFilter = el.dataset.vfilter; render(); });
     });
 
     const vSearch = document.getElementById('videoSearchInp');
@@ -1656,70 +1716,35 @@
     }
 
     main.querySelectorAll('[data-grocery]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const k = el.dataset.grocery;
-        state.groceries[k] = !state.groceries[k];
-        saveState();
-        render();
-      });
+      el.addEventListener('click', () => { state.groceries[el.dataset.grocery] = !state.groceries[el.dataset.grocery]; saveState(); render(); });
     });
 
     const addG = document.getElementById('addGroceryBtn');
-    if (addG) {
-      addG.addEventListener('click', () => {
-        const val = (document.getElementById('newGroceryInp').value || '').trim();
-        if (val) {
-          if (!state.customGroceries) state.customGroceries = [];
-          state.customGroceries.push({ name: val, done: false });
-          saveState();
-          render();
-        }
-      });
-    }
+    if (addG) addG.addEventListener('click', () => {
+      const val = (document.getElementById('newGroceryInp')?.value || '').trim();
+      if (val) { state.customGroceries.push({ name: val, done: false }); saveState(); render(); }
+    });
 
     main.querySelectorAll('[data-togglecustomg]').forEach((el) => {
       el.addEventListener('click', () => {
         const idx = Number(el.dataset.togglecustomg);
-        if (state.customGroceries[idx]) {
-          state.customGroceries[idx].done = !state.customGroceries[idx].done;
-          saveState();
-          render();
-        }
+        if (state.customGroceries[idx]) { state.customGroceries[idx].done = !state.customGroceries[idx].done; saveState(); render(); }
       });
     });
 
     main.querySelectorAll('[data-delcustomg]').forEach((el) => {
-      el.addEventListener('click', () => {
-        const idx = Number(el.dataset.delcustomg);
-        state.customGroceries.splice(idx, 1);
-        saveState();
-        render();
-      });
+      el.addEventListener('click', () => { state.customGroceries.splice(Number(el.dataset.delcustomg), 1); saveState(); render(); });
     });
 
     main.querySelectorAll('[data-action="water-add"]').forEach((el) => {
-      el.addEventListener('click', () => {
-        state.waterOz[`d${dayObj.dayIndex}`] = Math.min(192, (state.waterOz[`d${dayObj.dayIndex}`] || 0) + 16);
-        saveState();
-        render();
-      });
+      el.addEventListener('click', () => { state.waterOz[`d${dayObj.dayIndex}`] = Math.min(192, (state.waterOz[`d${dayObj.dayIndex}`] || 0) + 16); saveState(); render(); });
     });
-
     main.querySelectorAll('[data-action="water-sub"]').forEach((el) => {
-      el.addEventListener('click', () => {
-        state.waterOz[`d${dayObj.dayIndex}`] = Math.max(0, (state.waterOz[`d${dayObj.dayIndex}`] || 0) - 16);
-        saveState();
-        render();
-      });
+      el.addEventListener('click', () => { state.waterOz[`d${dayObj.dayIndex}`] = Math.max(0, (state.waterOz[`d${dayObj.dayIndex}`] || 0) - 16); saveState(); render(); });
     });
 
     const grocBanner = document.getElementById('openGroceryBanner');
-    if (grocBanner) grocBanner.addEventListener('click', () => {
-      activeTab = 'more';
-      moreSection = 'grocery';
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      render();
-    });
+    if (grocBanner) grocBanner.addEventListener('click', () => { activeTab = 'more'; moreSection = 'grocery'; window.scrollTo({ top: 0, behavior: 'smooth' }); render(); });
 
     const inlineSwap = document.getElementById('inlineSwapBtn');
     if (inlineSwap) inlineSwap.addEventListener('click', openSwapSheet);
@@ -1729,48 +1754,24 @@
     if (trainTimer) trainTimer.addEventListener('click', openTimerSheet);
 
     const trainDone = document.getElementById('trainMarkDoneBtn');
-    if (trainDone) trainDone.addEventListener('click', () => {
-      state.completedSessions[sess.id] = !state.completedSessions[sess.id];
-      saveState();
-      render();
-    });
+    if (trainDone) trainDone.addEventListener('click', () => { state.completedSessions[sess.id] = !state.completedSessions[sess.id]; saveState(); render(); });
 
     const clearG = document.getElementById('clearGroceryBtn');
-    if (clearG) clearG.addEventListener('click', () => {
-      state.groceries = {};
-      (state.customGroceries || []).forEach((c) => { c.done = false; });
-      saveState();
-      render();
-    });
+    if (clearG) clearG.addEventListener('click', () => { state.groceries = {}; (state.customGroceries || []).forEach((c) => { c.done = false; }); saveState(); render(); });
 
     const paceSlider = document.getElementById('paceSlider');
-    if (paceSlider) {
-      paceSlider.addEventListener('input', () => {
-        state.goalLossPerWeek = parseFloat(paceSlider.value);
-        saveState();
-        render();
-      });
-    }
+    if (paceSlider) paceSlider.addEventListener('input', () => { state.goalLossPerWeek = parseFloat(paceSlider.value); saveState(); render(); });
 
     const addLog = document.getElementById('addLogBtn');
     if (addLog) addLog.addEventListener('click', () => {
       const w = parseFloat(document.getElementById('inpWeight').value);
       const wst = parseFloat(document.getElementById('inpWaist').value);
-      if (!isNaN(w) && !isNaN(wst)) {
-        state.bodyLogs.push({ date: new Date().toISOString().slice(0, 10), weight: w, waist: wst });
-        saveState();
-        render();
-      }
+      if (!isNaN(w) && !isNaN(wst)) { state.bodyLogs.push({ date: new Date().toISOString().slice(0, 10), weight: w, waist: wst }); saveState(); render(); }
     });
 
     main.querySelectorAll('[data-dellog]').forEach((el) => {
       el.addEventListener('click', () => {
-        const idx = Number(el.dataset.dellog);
-        if (state.bodyLogs.length > 1) {
-          state.bodyLogs.splice(idx, 1);
-          saveState();
-          render();
-        }
+        if (state.bodyLogs.length > 1) { state.bodyLogs.splice(Number(el.dataset.dellog), 1); saveState(); render(); }
       });
     });
 
@@ -1788,15 +1789,8 @@
           try {
             const parsed = JSON.parse(reader.result);
             const restored = parsed.fullStateBackup || parsed;
-            if (restored && typeof restored === 'object') {
-              state = { ...loadState(), ...restored };
-              saveState(true);
-              render();
-              alert('Backup restored successfully!');
-            }
-          } catch (err) {
-            alert('Could not read backup JSON file.');
-          }
+            if (restored && typeof restored === 'object') { state = { ...loadState(), ...restored }; saveState(true); render(); alert('Backup restored successfully!'); }
+          } catch (err) { alert('Could not read backup JSON file.'); }
         };
         reader.readAsText(file);
       });
@@ -1820,20 +1814,21 @@
     });
   }
 
+  // Global Chrome & Modal Close Listeners
   document.getElementById('brandHome').addEventListener('click', () => { activeTab = 'today'; render(); });
   document.getElementById('openTimerBtn').addEventListener('click', openTimerSheet);
   document.getElementById('openSwapModalBtn').addEventListener('click', openSwapSheet);
+  ['timerSheet', 'swapSheet', 'recipeSheet', 'mealSwapSheet'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', (e) => { if (e.target.id === id) el.classList.add('hidden'); });
+  });
   document.getElementById('closeTimerBtn').addEventListener('click', () => document.getElementById('timerSheet').classList.add('hidden'));
   document.getElementById('closeSwapBtn').addEventListener('click', () => document.getElementById('swapSheet').classList.add('hidden'));
-  document.getElementById('timerSheet').addEventListener('click', (e) => { if (e.target.id === 'timerSheet') e.currentTarget.classList.add('hidden'); });
-  document.getElementById('swapSheet').addEventListener('click', (e) => { if (e.target.id === 'swapSheet') e.currentTarget.classList.add('hidden'); });
+  document.getElementById('closeRecipeBtn').addEventListener('click', () => document.getElementById('recipeSheet').classList.add('hidden'));
+  document.getElementById('closeMealSwapBtn').addEventListener('click', () => document.getElementById('mealSwapSheet').classList.add('hidden'));
 
   document.querySelectorAll('#bottomNav .nav-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      activeTab = btn.dataset.tab;
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      render();
-    });
+    btn.addEventListener('click', () => { activeTab = btn.dataset.tab; window.scrollTo({ top: 0, behavior: 'smooth' }); render(); });
   });
 
   setTimerPresetForSession(getAssignedSession(activeDayIdx));

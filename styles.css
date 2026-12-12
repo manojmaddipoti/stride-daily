@@ -1145,4 +1145,86 @@ body {
   color: var(--forest);
 }
 
+/* Recipe Sheet & Dynamic Meal Swaps */
+.recipe-macros {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.recipe-macro-box {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 4px;
+  text-align: center;
+}
+
+.recipe-macro-val {
+  font-size: 0.92rem;
+  font-weight: 800;
+  color: var(--forest);
+}
+
+.recipe-macro-lbl {
+  font-size: 0.68rem;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+
+.recipe-sec-title {
+  font-size: 0.78rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--forest-mid);
+  margin: 14px 0 8px;
+}
+
+.ing-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ing-list li {
+  display: flex;
+  gap: 8px;
+  font-size: 0.84rem;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--surface-soft);
+}
+
+.ing-qty {
+  font-weight: 750;
+  color: var(--forest);
+  white-space: nowrap;
+}
+
+.step-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.84rem;
+  color: var(--ink);
+}
+
+.step-list li {
+  line-height: 1.48;
+}
+
+.groc-qty-sub {
+  font-size: 0.73rem;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+
 

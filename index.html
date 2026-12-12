@@ -72,6 +72,38 @@
     </div>
   </div>
 
+  <!-- Slide-Up Recipe Detail Sheet -->
+  <div class="sheet-backdrop hidden" id="recipeSheet">
+    <div class="sheet-card">
+      <div class="sheet-header">
+        <div>
+          <div class="sheet-eyebrow" id="recipeSheetMeta">Recipe</div>
+          <h3 class="sheet-title" id="recipeSheetTitle">Recipe Details</h3>
+        </div>
+        <button class="icon-action" id="closeRecipeBtn" type="button" aria-label="Close recipe">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="recipeSheetBody"></div>
+    </div>
+  </div>
+
+  <!-- Slide-Up Meal / Shake Swap Sheet -->
+  <div class="sheet-backdrop hidden" id="mealSwapSheet">
+    <div class="sheet-card">
+      <div class="sheet-header">
+        <div>
+          <div class="sheet-eyebrow" id="mealSwapMeta">Swap Meal</div>
+          <h3 class="sheet-title" id="mealSwapTitle">Choose an alternative</h3>
+        </div>
+        <button class="icon-action" id="closeMealSwapBtn" type="button" aria-label="Close meal swap">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="mealSwapBody"></div>
+    </div>
+  </div>
+
   <nav class="bottom-nav" aria-label="Primary">
     <div class="bottom-nav-inner" id="bottomNav">
       <button class="nav-tab active" data-tab="today" type="button">
