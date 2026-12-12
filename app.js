@@ -13,9 +13,13 @@
   const orderedDays = [1, 2, 3, 4, 5, 6, 0].map((dayIdx, offset) => {
     const dt = new Date(mondayDate);
     dt.setDate(mondayDate.getDate() + offset);
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
     return {
       dayIdx,
       dateObj: dt,
+      iso: `${y}-${m}-${d}`,
       dayNum: dt.getDate(),
       fullDate: dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
     };
@@ -24,28 +28,142 @@
   function loadState() {
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) return JSON.parse(raw);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (!parsed.dailyHistory) parsed.dailyHistory = {};
+        return parsed;
+      }
     } catch (e) {}
     return {
       checks: {},
       daySessions: {},
       completedSessions: {},
-      activeSwaps: {},    // meal actually swapped in place!
-      customMeals: {},    // dayIdx -> [{ id, name, kcal, p }]
-      liftNotes: {},      // sessId_bi_ii -> "155 lb x 3"
+      activeSwaps: {},
+      customMeals: {},
+      liftNotes: {},
       waterOz: {},
       habits: {},
       groceries: {},
       customGroceries: [],
-      goalLossPerWeek: 1.0, // default 1.0 lb/week (-500 kcal/day)
+      dailyHistory: {},     // YYYY-MM-DD -> full daily snapshot for monthly export
+      goalLossPerWeek: 1.0,
       weekNum: 1,
       bodyLogs: [{ date: todayISO, weight: 203.0, waist: 38.0 }]
     };
   }
 
   let state = loadState();
-  function saveState() {
+  function snapshotDayToHistory(dayIdx) {
+    try {
+      const cal = orderedDays.find((c) => c.dayIdx === dayIdx);
+      if (!cal) return;
+      const dayObj = getDayData(dayIdx);
+      const sess = getAssignedSession(dayIdx);
+      const nut = calcNutrition(dayObj, sess);
+      const prog = calcSessionItems(sess);
+      const plannedChecked = [];
+      dayObj.meals.forEach((m, i) => {
+        if (state.checks[`d${dayIdx}_meal_${i}`]) {
+          const isSwapped = !!state.activeSwaps[`d${dayIdx}_mswap_${i}`];
+          plannedChecked.push(isSwapped ? m.swap : m.title);
+        }
+      });
+      const habitsDone = ['creatine', 'sleep', 'steps', 'clean'].filter((h) => !!state.habits[`d${dayIdx}_${h}`]);
+      const sessLiftNotes = {};
+      Object.keys(state.liftNotes || {}).forEach((k) => {
+        if (k.startsWith(sess.id + '_') && state.liftNotes[k]) sessLiftNotes[k] = state.liftNotes[k];
+      });
+      if (!state.dailyHistory) state.dailyHistory = {};
+      state.dailyHistory[cal.iso] = {
+        date: cal.iso,
+        dayName: dayObj.name,
+        workoutBadge: sess.badge,
+        workoutTitle: sess.title,
+        workoutItemsDone: prog.done,
+        workoutItemsTotal: prog.total,
+        sessionCompleted: !!state.completedSessions[sess.id],
+        targetKcal: nut.energy.targetKcal,
+        eatenKcal: nut.eaten.kcal,
+        eatenProtein: nut.eaten.p,
+        waterOz: state.waterOz[`d${dayIdx}`] || 0,
+        habits: habitsDone,
+        plannedMealsChecked: plannedChecked,
+        actualMealsLogged: (state.customMeals[dayIdx] || []).slice(),
+        liftNotes: sessLiftNotes
+      };
+    } catch (e) {}
+  }
+
+  function saveState(skipSnap) {
+    if (!skipSnap) snapshotDayToHistory(activeDayIdx);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (e) {}
+  }
+
+  function triggerDownload(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportMonthlyJSON() {
+    snapshotDayToHistory(activeDayIdx);
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      app: 'Stride',
+      profile: DATA.profile,
+      goalLossPerWeek: state.goalLossPerWeek,
+      weekNum: state.weekNum,
+      bodyLogs: state.bodyLogs,
+      dailyHistory: state.dailyHistory,
+      liftNotes: state.liftNotes,
+      fullStateBackup: state
+    };
+    triggerDownload(`stride-monthly-backup-${todayISO}.json`, JSON.stringify(payload, null, 2), 'application/json');
+  }
+
+  function exportMonthlyCSV() {
+    snapshotDayToHistory(activeDayIdx);
+    const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const bodyByDate = {};
+    (state.bodyLogs || []).forEach((b) => { bodyByDate[b.date] = b; });
+    const allDates = Array.from(new Set([...Object.keys(state.dailyHistory || {}), ...Object.keys(bodyByDate)])).sort();
+    const header = [
+      'Date', 'Day', 'Weight_lb', 'Waist_in', 'Workout', 'Workout_Done',
+      'Target_Kcal', 'Eaten_Kcal', 'Eaten_Protein_g', 'Water_oz',
+      'Habits', 'Planned_Meals_Checked', 'Actually_Ate_Entries', 'Lift_Notes'
+    ];
+    const rows = [header.join(',')];
+    allDates.forEach((dt) => {
+      const h = (state.dailyHistory || {})[dt] || {};
+      const b = bodyByDate[dt] || {};
+      const actualStr = (h.actualMealsLogged || [])
+        .map((m) => `[${m.slot || 'Other'}] ${m.name}${m.kcal ? ` (${m.kcal} kcal, ${m.p || 0}g P)` : ''}`)
+        .join(' | ');
+      const liftStr = Object.values(h.liftNotes || {}).join(' | ');
+      rows.push([
+        esc(dt),
+        esc(h.dayName || ''),
+        esc(b.weight ?? ''),
+        esc(b.waist ?? ''),
+        esc(h.workoutBadge ? `${h.workoutBadge}: ${h.workoutTitle}` : ''),
+        esc(h.workoutItemsTotal ? `${h.workoutItemsDone}/${h.workoutItemsTotal}` : ''),
+        esc(h.targetKcal ?? ''),
+        esc(h.eatenKcal ?? ''),
+        esc(h.eatenProtein ?? ''),
+        esc(h.waterOz ?? ''),
+        esc((h.habits || []).join('; ')),
+        esc((h.plannedMealsChecked || []).join(' | ')),
+        esc(actualStr),
+        esc(liftStr)
+      ].join(','));
+    });
+    triggerDownload(`stride-monthly-summary-${todayISO}.csv`, rows.join('\n'), 'text/csv;charset=utf-8;');
   }
 
   let activeDayIdx = todayRealIdx;
@@ -357,6 +475,61 @@
     `;
   }
 
+  function renderActualFoodBox(dayObj, nut) {
+    const loggedHtml = nut.extras
+      .map(
+        (ex, idx) => `
+        <div class="ate-logged-item">
+          <div style="min-width:0">
+            <div class="ate-slot-tag">${ex.slot || 'Actually Ate'}</div>
+            <div class="row-title" style="font-size:0.86rem">${ex.name}</div>
+            <div class="row-meta">${ex.kcal ? `${ex.kcal} kcal` : 'No kcal entered'}${ex.p ? ` · ${ex.p} g protein` : ''}</div>
+          </div>
+          <button type="button" class="del-btn" data-delextra="${idx}" aria-label="Remove logged food">Remove</button>
+        </div>
+      `
+      )
+      .join('');
+
+    const presets = [
+      { label: '+ Ascent Whey (120 kcal)', slot: 'Snack', name: '1 scoop Ascent Whey', kcal: 120, p: 25 },
+      { label: '+ 2 Boiled Eggs (140 kcal)', slot: 'Breakfast', name: '2 Whole Eggs', kcal: 140, p: 12 },
+      { label: '+ Chicken & Rice (550 kcal)', slot: 'Lunch', name: 'Chicken & Basmati Rice Bowl', kcal: 550, p: 45 },
+      { label: '+ Coffee w/ Milk (80 kcal)', slot: 'Snack', name: 'Coffee with Milk', kcal: 80, p: 4 }
+    ];
+
+    return `
+      <div class="ate-box">
+        <div class="ate-box-title">
+          <span>What I actually ate (skipped / other)</span>
+          ${nut.extras.length ? `<span style="font-weight:600;color:var(--ink-muted)">${nut.extras.length} logged</span>` : ''}
+        </div>
+        ${loggedHtml}
+        <input type="text" id="extraName" class="field" placeholder="Type what you really ate (e.g. 2 dosas + egg curry, Chipotle bowl...)" />
+        <div class="ate-form-row three">
+          <select id="extraSlot" class="field" aria-label="Meal slot">
+            <option value="Breakfast">Breakfast</option>
+            <option value="Lunch" selected>Lunch</option>
+            <option value="Snack">Snack</option>
+            <option value="Dinner">Dinner</option>
+            <option value="Other">Other</option>
+          </select>
+          <input type="number" id="extraKcal" class="field" placeholder="kcal (opt)" />
+          <input type="number" id="extraPro" class="field" placeholder="Pro g (opt)" />
+          <button type="button" class="btn-forest" id="addExtraBtn">Add</button>
+        </div>
+        <div class="quick-chips">
+          ${presets
+            .map(
+              (pr, pi) =>
+                `<button type="button" class="quick-chip" data-presetfood="${pi}">${pr.label}</button>`
+            )
+            .join('')}
+        </div>
+      </div>
+    `;
+  }
+
   function renderTodayTab(dayObj, sess) {
     const nut = calcNutrition(dayObj, sess);
     const groc = calcGroceryCounts();
@@ -507,6 +680,7 @@
               <button type="button" class="text-link" data-goto="meals">Recipes & swaps</button>
             </div>
             <div class="row-list">${mealRows}</div>
+            ${renderActualFoodBox(dayObj, nut)}
             <div class="macro-summary">
               <div>
                 <div class="macro-big">${nut.eaten.kcal}</div>
@@ -737,16 +911,10 @@
 
       <section class="card" style="margin-bottom:14px">
         <div class="card-head" style="margin-bottom:4px">
-          <h2 class="card-title">Quick-log extra snack or drink</h2>
+          <h2 class="card-title">Log what you really ate instead</h2>
         </div>
-        <div class="row-sub">Ate off-plan or added coffee, fruit, or an extra scoop of Ascent Whey? Log it to keep your daily deficit exact.</div>
-        ${extrasHtml}
-        <div class="custom-add-form">
-          <input type="text" id="extraName" class="field" placeholder="Item (e.g. Latte, Apple)" />
-          <input type="number" id="extraKcal" class="field" placeholder="kcal" />
-          <input type="number" id="extraPro" class="field" placeholder="Pro (g)" />
-          <button type="button" class="btn-forest" id="addExtraBtn">Add</button>
-        </div>
+        <div class="row-sub">Skipped a suggested meal or ate out? Type it below (calories & protein are optional — enter them if you want them added to your daily deficit).</div>
+        ${renderActualFoodBox(dayObj, nut)}
       </section>
 
       <section class="card">
@@ -886,9 +1054,27 @@
         ${rows}
       </section>
 
+      <section class="card" style="margin-bottom:14px">
+        <div class="card-head">
+          <h2 class="card-title">Monthly Data Export & Plan Review</h2>
+          <span class="row-meta" style="font-weight:700">${Object.keys(state.dailyHistory || {}).length} day(s) archived</span>
+        </div>
+        <div class="row-sub" style="margin-bottom:12px">
+          Every day's checked meals, "What I actually ate" entries, workouts, lift scores, and weigh-ins are archived automatically by date. Download after a month to review in Excel/Sheets or upload the JSON to adjust your next month's plan.
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn-forest" id="exportCsvBtn">Download CSV (Spreadsheet)</button>
+          <button type="button" class="btn-soft" id="exportJsonBtn">Download JSON (Full Backup)</button>
+          <label class="btn-soft" style="cursor:pointer;display:inline-flex;align-items:center">
+            Import Backup
+            <input type="file" id="importJsonInp" accept="application/json,.json" style="display:none" />
+          </label>
+        </div>
+      </section>
+
       <section class="card">
         <div class="card-head"><h2 class="card-title">Weekly training cadence</h2></div>
-        <div class="row-sub" style="margin-bottom:10px">Advance week number or reset your weekly WOD/Run/Ruck checkmarks every Monday.</div>
+        <div class="row-sub" style="margin-bottom:10px">Advance week number or reset weekly checkmarks every Monday (your past daily history stays safely archived for monthly export).</div>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
           <button type="button" class="btn-soft" id="prevWeekBtn">Week -1</button>
           <span style="font-size:0.86rem;font-weight:700">Week ${state.weekNum || 1} of 12</span>
@@ -1256,20 +1442,51 @@
       });
     });
 
+    const submitExtraFood = () => {
+      const nameEl = document.getElementById('extraName');
+      const slotEl = document.getElementById('extraSlot');
+      const kcalEl = document.getElementById('extraKcal');
+      const proEl = document.getElementById('extraPro');
+      const name = (nameEl?.value || '').trim();
+      if (!name) return;
+      const slot = slotEl ? slotEl.value : 'Actually Ate';
+      const kcal = parseInt(kcalEl?.value, 10) || 0;
+      const p = parseInt(proEl?.value, 10) || 0;
+      if (!state.customMeals[dayObj.dayIndex]) state.customMeals[dayObj.dayIndex] = [];
+      state.customMeals[dayObj.dayIndex].push({ slot, name, kcal, p });
+      saveState();
+      render();
+    };
+
     const addExtraBtn = document.getElementById('addExtraBtn');
-    if (addExtraBtn) {
-      addExtraBtn.addEventListener('click', () => {
-        const name = (document.getElementById('extraName').value || '').trim();
-        const kcal = parseInt(document.getElementById('extraKcal').value, 10);
-        const p = parseInt(document.getElementById('extraPro').value, 10) || 0;
-        if (name && !isNaN(kcal)) {
-          if (!state.customMeals[dayObj.dayIndex]) state.customMeals[dayObj.dayIndex] = [];
-          state.customMeals[dayObj.dayIndex].push({ name, kcal, p });
-          saveState();
-          render();
+    if (addExtraBtn) addExtraBtn.addEventListener('click', submitExtraFood);
+
+    const extraNameInp = document.getElementById('extraName');
+    if (extraNameInp) {
+      extraNameInp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitExtraFood();
         }
       });
     }
+
+    const foodPresets = [
+      { slot: 'Snack', name: '1 scoop Ascent Whey', kcal: 120, p: 25 },
+      { slot: 'Breakfast', name: '2 Whole Eggs', kcal: 140, p: 12 },
+      { slot: 'Lunch', name: 'Chicken & Basmati Rice Bowl', kcal: 550, p: 45 },
+      { slot: 'Snack', name: 'Coffee with Milk', kcal: 80, p: 4 }
+    ];
+    main.querySelectorAll('[data-presetfood]').forEach((el) => {
+      el.addEventListener('click', () => {
+        const pr = foodPresets[Number(el.dataset.presetfood)];
+        if (!pr) return;
+        if (!state.customMeals[dayObj.dayIndex]) state.customMeals[dayObj.dayIndex] = [];
+        state.customMeals[dayObj.dayIndex].push({ ...pr });
+        saveState();
+        render();
+      });
+    });
 
     main.querySelectorAll('[data-delextra]').forEach((el) => {
       el.addEventListener('click', () => {
@@ -1443,15 +1660,47 @@
       });
     });
 
+    const expCsv = document.getElementById('exportCsvBtn');
+    const expJson = document.getElementById('exportJsonBtn');
+    const impJson = document.getElementById('importJsonInp');
+    if (expCsv) expCsv.addEventListener('click', exportMonthlyCSV);
+    if (expJson) expJson.addEventListener('click', exportMonthlyJSON);
+    if (impJson) {
+      impJson.addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const parsed = JSON.parse(reader.result);
+            const restored = parsed.fullStateBackup || parsed;
+            if (restored && typeof restored === 'object') {
+              state = { ...loadState(), ...restored };
+              saveState(true);
+              render();
+              alert('Backup restored successfully!');
+            }
+          } catch (err) {
+            alert('Could not read backup JSON file.');
+          }
+        };
+        reader.readAsText(file);
+      });
+    }
+
     const prevWk = document.getElementById('prevWeekBtn');
     const nextWk = document.getElementById('nextWeekBtn');
     const resetWk = document.getElementById('resetWeekQuotaBtn');
-    if (prevWk) prevWk.addEventListener('click', () => { state.weekNum = Math.max(1, (state.weekNum || 1) - 1); saveState(); render(); });
-    if (nextWk) nextWk.addEventListener('click', () => { state.weekNum = Math.min(12, (state.weekNum || 1) + 1); saveState(); render(); });
+    if (prevWk) prevWk.addEventListener('click', () => { state.weekNum = Math.max(1, (state.weekNum || 1) - 1); saveState(true); render(); });
+    if (nextWk) nextWk.addEventListener('click', () => { state.weekNum = Math.min(12, (state.weekNum || 1) + 1); saveState(true); render(); });
     if (resetWk) resetWk.addEventListener('click', () => {
+      orderedDays.forEach((c) => snapshotDayToHistory(c.dayIdx));
       state.completedSessions = {};
-      Object.keys(state.checks).forEach((k) => { if (k.startsWith('sess_')) delete state.checks[k]; });
-      saveState();
+      state.checks = {};
+      state.customMeals = {};
+      state.waterOz = {};
+      state.habits = {};
+      saveState(true);
       render();
     });
   }

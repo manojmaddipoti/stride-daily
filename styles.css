@@ -1068,3 +1068,81 @@ body {
   color: #b91c1c;
 }
 
+/* What I Actually Ate Box */
+.ate-box {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.ate-box-title {
+  font-size: 0.78rem;
+  font-weight: 750;
+  color: var(--forest);
+  margin-bottom: 6px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ate-form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ate-form-row.three {
+  grid-template-columns: 0.9fr 0.85fr 0.85fr auto;
+}
+
+@media (max-width: 480px) {
+  .ate-form-row.three {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.ate-logged-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 11px;
+  margin-bottom: 6px;
+}
+
+.ate-slot-tag {
+  font-size: 0.68rem;
+  font-weight: 750;
+  color: var(--forest-mid);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.quick-chip {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+  border-radius: 999px;
+  padding: 4px 9px;
+  font-size: 0.71rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.quick-chip:hover {
+  border-color: var(--forest);
+  color: var(--forest);
+}
+
+

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'stride-v4';
+const CACHE_NAME = 'stride-v5';
 const ASSETS = [
   './',
   './index.html',
